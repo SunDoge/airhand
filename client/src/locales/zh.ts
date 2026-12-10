@@ -525,6 +525,7 @@ export default {
   "fileError.busy": "同时传的太多了，请稍后再试",
   "fileError.tooMany": "文件夹里的东西太多了",
   "fileError.closed": "连接断了",
+  "notice.waylandPermission": "对方的 Wayland 系统没有授予屏幕共享和远程控制权限。请重新连接，并让对方在系统窗口中选择显示器后允许共享与控制",
 
   // 网页版用不了时的说明
   "web.insecure.title": "请通过 HTTPS 打开",
