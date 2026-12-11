@@ -376,30 +376,43 @@ mod tests {
         assert!(error.to_string().contains("shorter"));
     }
 
-    /// 在真实 Wayland 会话中会弹出系统共享/控制授权框，并等待第一帧。
+    /// 在真实 Wayland 会话中打开、关闭并重新打开屏幕共享，验证两次都能收到首帧。
     /// `cargo test --lib wayland_portal_capture -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn wayland_portal_capture() {
         assert!(crate::host::x11::is_wayland_session());
-        let displays = crate::host::wayland::displays().expect("portal display selection");
-        assert!(!displays.is_empty());
-        let mut capture = WaylandCapturer::open(displays[0].index).expect("open PipeWire capture");
+        for round in 1..=2 {
+            eprintln!("Wayland capture attempt {round}");
+            crate::host::wayland::begin_session();
+            let result = first_frame();
+            crate::host::wayland::end_session();
+            result.unwrap_or_else(|error| panic!("Wayland capture attempt {round}: {error:#}"));
+            if round == 1 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+
+    fn first_frame() -> Result<()> {
+        let displays = crate::host::wayland::displays()?;
+        let display = displays
+            .first()
+            .context("the portal returned no displays")?;
+        let mut capture = WaylandCapturer::open(display.index)?;
         let mut pool = FramePool::default();
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            let update = capture
-                .next(Duration::from_millis(250), &mut pool, false)
-                .expect("capture update");
+            let update = capture.next(Duration::from_millis(250), &mut pool, false)?;
             if let Some(frame) = update.frame {
                 assert!(frame.width > 0 && frame.height > 0);
                 assert_eq!(
                     frame.pixels().unwrap().len(),
                     frame.width as usize * frame.height as usize * 4
                 );
-                return;
+                return Ok(());
             }
         }
-        panic!("the Wayland portal produced no frame within 10 seconds");
+        bail!("the Wayland portal produced no frame within 10 seconds");
     }
 }

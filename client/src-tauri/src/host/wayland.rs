@@ -7,6 +7,7 @@
 use std::{
     os::fd::OwnedFd,
     sync::{Arc, LazyLock, Mutex},
+    time::Duration,
 };
 
 use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton};
@@ -18,7 +19,9 @@ use ashpd::desktop::{
     },
     screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType, Stream},
 };
-use tracing::info;
+use tracing::{info, warn};
+
+use crate::config;
 
 use super::input::evdev;
 
@@ -35,6 +38,51 @@ struct PortalFailure {
 }
 
 static PORTAL: LazyLock<Mutex<PortalCache>> = LazyLock::new(Default::default);
+
+const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(30);
+const SYSTEM_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn session_locked() -> ashpd::zbus::Result<bool> {
+    let bus = ashpd::zbus::Connection::system().await?;
+    let login_session = ashpd::zbus::Proxy::new(
+        &bus,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1/session/auto",
+        "org.freedesktop.login1.Session",
+    )
+    .await?;
+    login_session.get_property("LockedHint").await
+}
+
+async fn portal_proxies() -> Result<(RemoteDesktop, Screencast)> {
+    // ashpd's default constructors cache a process-wide connection. Its socket
+    // reader would stop with this session's runtime, leaving the next session
+    // with a cached connection that can no longer receive replies.
+    let bus = ashpd::zbus::Connection::session().await?;
+    let remote = RemoteDesktop::with_connection(bus.clone()).await?;
+    let screencast = Screencast::with_connection(bus).await?;
+    Ok((remote, screencast))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a desktop portal on the session bus"]
+fn wayland_portal_dbus_reconnect() {
+    for round in 1..=2 {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), portal_proxies())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("Wayland portal D-Bus initialization timed out on attempt {round}")
+                })
+                .unwrap();
+        });
+    }
+}
 
 pub(crate) struct PortalSession {
     runtime: tokio::runtime::Runtime,
@@ -53,32 +101,66 @@ impl PortalSession {
             .context("creating the Wayland portal runtime")?;
         let (remote, screencast, session, streams) = runtime
             .block_on(async {
-                let remote = RemoteDesktop::new().await?;
-                let screencast = Screencast::new().await?;
+                // Some desktop portals wait for the session to unlock before replying to Start.
+                if matches!(
+                    tokio::time::timeout(SYSTEM_QUERY_TIMEOUT, session_locked()).await,
+                    Ok(Ok(true))
+                ) {
+                    bail!("the Wayland desktop is locked; unlock it locally and reconnect");
+                }
+                let (remote, screencast) = portal_proxies().await?;
                 let session = remote.create_session(Default::default()).await?;
-                remote
-                    .select_devices(
-                        &session,
-                        SelectDevicesOptions::default()
-                            .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
-                            .set_persist_mode(PersistMode::DoNot),
-                    )
-                    .await?;
+                let mut devices = SelectDevicesOptions::default()
+                    .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER);
+                let restore_token = if remote.version() >= 2 {
+                    let token = config::wayland_restore_token();
+                    devices = devices
+                        .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                        .set_restore_token(token.as_deref());
+                    token
+                } else {
+                    None
+                };
+                remote.select_devices(&session, devices).await?.response()?;
+                // Only RemoteDesktop manages persistence for a combined session.
                 screencast
                     .select_sources(
                         &session,
                         SelectSourcesOptions::default()
                             .set_cursor_mode(CursorMode::HIDDEN)
                             .set_sources(SourceType::MONITOR)
-                            .set_multiple(true)
-                            .set_persist_mode(PersistMode::DoNot),
+                            .set_multiple(true),
                     )
-                    .await?;
-                let response = remote
-                    .start(&session, None, Default::default())
                     .await?
                     .response()?;
-                Ok::<_, ashpd::Error>((remote, screencast, session, response.streams().to_vec()))
+                let start = tokio::time::timeout(AUTHORIZATION_TIMEOUT, async {
+                    remote
+                        .start(&session, None, Default::default())
+                        .await?
+                        .response()
+                })
+                .await
+                .context("waiting for Wayland portal authorization timed out")
+                .and_then(|result| result.context("the Wayland portal rejected authorization"));
+                let response = match start {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let _ = tokio::time::timeout(SYSTEM_QUERY_TIMEOUT, session.close()).await;
+                        return Err(error);
+                    }
+                };
+                let next_token = response.restore_token();
+                if (restore_token.is_some() || next_token.is_some())
+                    && let Err(error) = config::save_wayland_restore_token(next_token)
+                {
+                    warn!("saving the Wayland portal authorization failed: {error:#}");
+                }
+                tracing::debug!(
+                    requested_restore = restore_token.is_some(),
+                    can_restore_again = next_token.is_some(),
+                    "Wayland portal authorization completed"
+                );
+                Ok((remote, screencast, session, response.streams().to_vec()))
             })
             .context("the Wayland screen/control permission was not granted")?;
         if streams.is_empty() {
