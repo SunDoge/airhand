@@ -153,7 +153,7 @@ pub struct Settings {
     /// 见 `host::virtual_display`）。
     /// 模板里没有它：要禁止时手动写上 `privacy_mode = false`
     pub privacy_mode: bool,
-    /// 远程控制结束后锁屏（`lock_on_end`，被控端，见 `host::ending`）。模板里没有它：在托盘菜单里切换时写入
+    /// 远程控制结束后锁屏（`lock_on_end`，被控端，见 `host::ending`）。模板里没有它：在设置 → 本机里切换时写入
     /// （[`save_lock_on_end`]，马上生效，不用重新启动）
     pub lock_on_end: bool,
     /// 允许远程终端（`remote_terminal`，被控端，见 `host::terminal`）。模板里没有它：在托盘菜单里切换时写入
@@ -193,7 +193,7 @@ impl Default for Settings {
             language: None,
             theme: crate::theme::Theme::System,
             privacy_mode: true,
-            lock_on_end: true,
+            lock_on_end: false,
             remote_terminal: true,
             terminal_shell: None,
             prevent_sleep: false,
@@ -1147,7 +1147,7 @@ pub fn save_lock_on_end(on: bool) -> Result<()> {
     })
 }
 
-/// 写入 `lock_on_end`（模板里没有：默认锁屏。加上时带一段说明）
+/// 写入 `lock_on_end`（模板里没有：默认不锁屏。加上时带一段说明）
 fn put_lock_on_end(doc: &mut DocumentMut, on: bool) {
     put_setting(doc, "lock_on_end", toml_edit::value(on), lock_on_end_note);
 }
@@ -1538,11 +1538,53 @@ pub fn save_pairing_state(s: &PairingState) -> Result<()> {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn restore_token_in<'a>(doc: &'a DocumentMut, key: &str) -> Option<&'a str> {
+    doc.get("paired")?
+        .as_array_of_tables()?
+        .iter()
+        .find(|t| t.get("key").and_then(Item::as_str) == Some(key))?
+        .get("wayland_restore_token")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn wayland_restore_token(key: &str) -> Option<String> {
+    let doc = read_text()?.parse::<DocumentMut>().ok()?;
+    restore_token_in(&doc, key).map(str::to_owned)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn save_wayland_restore_token(key: &str, token: Option<&str>) -> Result<()> {
+    edit(|doc| {
+        if let Some(t) = doc
+            .get_mut("paired")
+            .and_then(Item::as_array_of_tables_mut)
+            .and_then(|arr| {
+                arr.iter_mut()
+                    .find(|t| t.get("key").and_then(Item::as_str) == Some(key))
+            })
+        {
+            if let Some(token) = token {
+                t["wayland_restore_token"] = toml_edit::value(token);
+            } else {
+                t.remove("wayland_restore_token");
+            }
+        }
+        Ok(())
+    })
+}
+
 fn put_paired(doc: &mut DocumentMut, list: &[Paired]) {
     let mut arr = toml_edit::ArrayOfTables::new();
     for p in list.iter().take(airhand_link::host::pairing::MAX_PAIRED) {
         let mut t = toml_edit::Table::new();
         t["key"] = toml_edit::value(&p.key);
+        #[cfg(target_os = "linux")]
+        if let Some(token) = restore_token_in(doc, &p.key) {
+            t["wayland_restore_token"] = toml_edit::value(token);
+        }
         t["name"] = toml_edit::value(&p.name);
         if let Some(dt) = crate::devices::from_millis(p.since) {
             t["since"] = toml_edit::value(dt);
@@ -1568,29 +1610,6 @@ fn host_table(doc: &mut DocumentMut) -> Result<&mut toml_edit::Table> {
     });
     item.as_table_mut()
         .ok_or_else(|| anyhow::anyhow!("`host` in config.toml must be a table"))
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn wayland_restore_token() -> Option<String> {
-    let doc = read_text()?.parse::<DocumentMut>().ok()?;
-    doc.get("host")?
-        .get("wayland_restore_token")?
-        .as_str()
-        .filter(|token| !token.is_empty())
-        .map(str::to_owned)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn save_wayland_restore_token(token: Option<&str>) -> Result<()> {
-    edit(|doc| {
-        let host = host_table(doc)?;
-        if let Some(token) = token {
-            host["wayland_restore_token"] = toml_edit::value(token);
-        } else {
-            host.remove("wayland_restore_token");
-        }
-        Ok(())
-    })
 }
 
 /// 控制台的身份（端到端握手里的静态密钥）：`[controller]` 里这个账户解得开的那一把。
@@ -1822,6 +1841,25 @@ pub(crate) mod secret {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_restore_token_follows_only_the_original_pairing() {
+        let mut doc = DocumentMut::new();
+        let mut paired = vec![Paired {
+            key: "cd".repeat(32),
+            name: "desktop".into(),
+            since: 0,
+        }];
+        put_paired(&mut doc, &paired);
+        doc["paired"][0]["wayland_restore_token"] = toml_edit::value("grant");
+        put_paired(&mut doc, &paired);
+        assert_eq!(restore_token_in(&doc, &paired[0].key), Some("grant"));
+        paired[0].key = "ab".repeat(32);
+        put_paired(&mut doc, &paired);
+        assert_eq!(restore_token_in(&doc, &paired[0].key), None);
+        assert!(!doc.to_string().contains("grant"));
+    }
+
     /// 第一次连上服务器时记下的指纹：跟着服务器地址走，再记只改值，文件被删掉重新生成时接着用
     #[test]
     fn server_trust_roundtrip_and_survives_regeneration() {
@@ -1913,33 +1951,33 @@ mod tests {
         assert_eq!(parse(foreign).unwrap().code(), None);
     }
 
-    /// 远程控制结束后默认锁屏（模板里没有这一项）；在托盘菜单里关掉时记下，带一段说明，之后只改值；
+    /// 远程控制结束后默认不锁屏（模板里没有这一项）；在设置里打开时记下，带一段说明，之后只改值；
     /// 文件被删掉重新生成时接着用
     #[test]
     fn lock_on_end_is_saved() {
         let tpl = template();
         assert!(!tpl.contains("lock_on_end"));
-        assert!(parse(&tpl).unwrap().lock_on_end);
+        assert!(!parse(&tpl).unwrap().lock_on_end);
 
         let mut doc: DocumentMut = tpl.parse().unwrap();
-        put_lock_on_end(&mut doc, false);
+        put_lock_on_end(&mut doc, true);
         let text = doc.to_string();
         let note = lock_on_end_note();
         let note = note.lines().next().unwrap();
         let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
-        assert!(at(note) < at("lock_on_end = false"));
-        assert!(at("lock_on_end = false") < at("[code]"));
-        assert!(!parse(&text).unwrap().lock_on_end);
-
-        put_lock_on_end(&mut doc, true);
-        let text = doc.to_string();
-        assert_eq!(text.matches(note).count(), 1);
-        assert_eq!(text.matches("lock_on_end = ").count(), 1);
+        assert!(at(note) < at("lock_on_end = true"));
+        assert!(at("lock_on_end = true") < at("[code]"));
         assert!(parse(&text).unwrap().lock_on_end);
 
         put_lock_on_end(&mut doc, false);
+        let text = doc.to_string();
+        assert_eq!(text.matches(note).count(), 1);
+        assert_eq!(text.matches("lock_on_end = ").count(), 1);
+        assert!(!parse(&text).unwrap().lock_on_end);
+
+        put_lock_on_end(&mut doc, true);
         let again = regenerate(Some(&doc.to_string())).unwrap().to_string();
-        assert!(!parse(&again).unwrap().lock_on_end);
+        assert!(parse(&again).unwrap().lock_on_end);
     }
 
     /// 远程终端默认允许（模板里没有这一项）；在托盘里关掉时记下，带一段说明；文件被删掉重新生成时接着用。

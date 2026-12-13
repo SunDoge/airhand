@@ -1,520 +1,520 @@
-//! Linux Wayland portal 会话。
+//! Wayland 被控端：每个确认了握手的控制端各自申请一次桌面门户授权。屏幕和输入必须在
+//! 同一个 RemoteDesktop 会话里；只有 ScreenCast 的桌面可以只看。绝不拿另一个控制端的
+//! 授权，也不在拒绝 / 撤销后改用 XWayland 或反复弹窗。
 //!
-//! RemoteDesktop 和 ScreenCast 必须共用同一个 portal session：用户只授权一次，PipeWire
-//! 节点用于采集，输入事件通过 RemoteDesktop 接口注入。会话在进程内共享，避免每个控制端都
-//! 弹一次系统授权框。
+//! GDBus 的信号交给订阅时的 GLib 主循环。单独开一条总线连接和一个线程，不依赖托盘的
+//! 主循环（headless_host 也能用）。会话丢掉接收端时关连接，连还没回答的授权对话框也会撤下。
 
-use std::{
-    os::fd::OwnedFd,
-    sync::{Arc, LazyLock, Mutex},
-    time::Duration,
-};
+use std::collections::HashMap;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
-use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton};
-use anyhow::{Context, Result, anyhow, bail};
-use ashpd::desktop::{
-    PersistMode, Session,
-    remote_desktop::{
-        DeviceType, KeyState, NotifyPointerAxisOptions, RemoteDesktop, SelectDevicesOptions,
-    },
-    screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType, Stream},
-};
-use tracing::{info, warn};
+use airhand_proto::session::{DisplayInfo, StreamView};
+use anyhow::{Context, Result, bail, ensure};
+use gio::prelude::*;
+use gio::{DBusCallFlags, DBusConnection, DBusConnectionFlags, DBusSignalFlags};
+use glib::Variant;
+use glib::variant::{Handle, ObjectPath};
+use tokio::sync::mpsc;
 
-use crate::config;
+const BUS: &str = "org.freedesktop.portal.Desktop";
+const PATH: &str = "/org/freedesktop/portal/desktop";
+const DESKTOP: &str = "org.freedesktop.portal.RemoteDesktop";
+const CAST: &str = "org.freedesktop.portal.ScreenCast";
+const SESSION: &str = "org.freedesktop.portal.Session";
+const EMBEDDED: u32 = 2;
+pub const KEYBOARD: u32 = 1;
+pub const POINTER: u32 = 2;
 
-use super::input::evdev;
+type Dict = HashMap<String, Variant>;
 
-#[derive(Default)]
-struct PortalCache {
-    session: Option<Arc<PortalSession>>,
-    failure: Option<PortalFailure>,
-    leases: usize,
+/// XWayland 也有 DISPLAY；反过来，纯 Wayland 不一定有 DISPLAY。
+pub fn active() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
+            || super::x11::X11::connect().is_ok_and(|x| x.has_extension("XWAYLAND"))
+    })
 }
 
-struct PortalFailure {
-    detail: String,
-    permission: bool,
+pub struct Portal {
+    pub view: Vec<StreamView>,
+    pub audio: bool,
+    pub session: Option<Arc<Session>>,
+    events: Option<mpsc::UnboundedReceiver<Event>>,
 }
 
-static PORTAL: LazyLock<Mutex<PortalCache>> = LazyLock::new(Default::default);
-
-const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(30);
-const SYSTEM_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-
-async fn session_locked() -> ashpd::zbus::Result<bool> {
-    let bus = ashpd::zbus::Connection::system().await?;
-    let login_session = ashpd::zbus::Proxy::new(
-        &bus,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1/session/auto",
-        "org.freedesktop.login1.Session",
-    )
-    .await?;
-    login_session.get_property("LockedHint").await
+pub enum Event {
+    Started(Arc<Session>),
+    /// 本机用户取消了授权，或从系统界面停止了共享
+    Closed,
+    /// 没有可用的门户、PipeWire 插件等
+    Failed,
 }
 
-async fn portal_proxies() -> Result<(RemoteDesktop, Screencast)> {
-    // ashpd's default constructors cache a process-wide connection. Its socket
-    // reader would stop with this session's runtime, leaving the next session
-    // with a cached connection that can no longer receive replies.
-    let bus = ashpd::zbus::Connection::session().await?;
-    let remote = RemoteDesktop::with_connection(bus.clone()).await?;
-    let screencast = Screencast::with_connection(bus).await?;
-    Ok((remote, screencast))
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "requires a desktop portal on the session bus"]
-fn wayland_portal_dbus_reconnect() {
-    for round in 1..=2 {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(3), portal_proxies())
-                .await
-                .unwrap_or_else(|_| {
-                    panic!("Wayland portal D-Bus initialization timed out on attempt {round}")
-                })
-                .unwrap();
-        });
-    }
-}
-
-pub(crate) struct PortalSession {
-    runtime: tokio::runtime::Runtime,
-    remote: RemoteDesktop,
-    screencast: Screencast,
-    session: Session<RemoteDesktop>,
-    streams: Vec<Stream>,
-}
-
-impl PortalSession {
-    fn open() -> Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("airhand-portal")
-            .build()
-            .context("creating the Wayland portal runtime")?;
-        let (remote, screencast, session, streams) = runtime
-            .block_on(async {
-                // Some desktop portals wait for the session to unlock before replying to Start.
-                if matches!(
-                    tokio::time::timeout(SYSTEM_QUERY_TIMEOUT, session_locked()).await,
-                    Ok(Ok(true))
-                ) {
-                    bail!("the Wayland desktop is locked; unlock it locally and reconnect");
-                }
-                let (remote, screencast) = portal_proxies().await?;
-                let session = remote.create_session(Default::default()).await?;
-                let mut devices = SelectDevicesOptions::default()
-                    .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER);
-                let restore_token = if remote.version() >= 2 {
-                    let token = config::wayland_restore_token();
-                    devices = devices
-                        .set_persist_mode(PersistMode::ExplicitlyRevoked)
-                        .set_restore_token(token.as_deref());
-                    token
-                } else {
-                    None
-                };
-                remote.select_devices(&session, devices).await?.response()?;
-                // Only RemoteDesktop manages persistence for a combined session.
-                screencast
-                    .select_sources(
-                        &session,
-                        SelectSourcesOptions::default()
-                            .set_cursor_mode(CursorMode::HIDDEN)
-                            .set_sources(SourceType::MONITOR)
-                            .set_multiple(true),
-                    )
-                    .await?
-                    .response()?;
-                let start = tokio::time::timeout(AUTHORIZATION_TIMEOUT, async {
-                    remote
-                        .start(&session, None, Default::default())
-                        .await?
-                        .response()
-                })
-                .await
-                .context("waiting for Wayland portal authorization timed out")
-                .and_then(|result| result.context("the Wayland portal rejected authorization"));
-                let response = match start {
-                    Ok(response) => response,
-                    Err(error) => {
-                        let _ = tokio::time::timeout(SYSTEM_QUERY_TIMEOUT, session.close()).await;
-                        return Err(error);
-                    }
-                };
-                let next_token = response.restore_token();
-                if (restore_token.is_some() || next_token.is_some())
-                    && let Err(error) = config::save_wayland_restore_token(next_token)
-                {
-                    warn!("saving the Wayland portal authorization failed: {error:#}");
-                }
-                tracing::debug!(
-                    requested_restore = restore_token.is_some(),
-                    can_restore_again = next_token.is_some(),
-                    "Wayland portal authorization completed"
-                );
-                Ok((remote, screencast, session, response.streams().to_vec()))
-            })
-            .context("the Wayland screen/control permission was not granted")?;
-        if streams.is_empty() {
-            bail!("the Wayland portal returned no selected display");
+impl Portal {
+    pub fn new(view: Vec<StreamView>, audio: bool) -> Self {
+        Self {
+            view,
+            audio,
+            session: None,
+            events: None,
         }
-        info!(displays = streams.len(), "Wayland portal session opened");
-        Ok(Self {
-            runtime,
-            remote,
-            screencast,
-            session,
-            streams,
-        })
     }
 
-    pub(crate) fn displays(&self) -> Vec<DisplayInfo> {
+    pub fn confirmed(&mut self, view_only: bool, controller: Option<[u8; 32]>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.events = Some(rx);
+        if let Err(e) = std::thread::Builder::new()
+            .name("airhand-portal".into())
+            .spawn(move || {
+                let context = glib::MainContext::new();
+                let result = context.block_on(run(&tx, view_only, controller));
+                if let Err(e) = result {
+                    tracing::warn!("can't share the Wayland desktop: {e:#}");
+                    let _ = tx.send(Event::Failed);
+                }
+            })
+        {
+            tracing::warn!("can't start the portal thread: {e}");
+        }
+    }
+
+    pub async fn next(&mut self) -> Event {
+        let Some(rx) = &mut self.events else {
+            return std::future::pending().await;
+        };
+        let event = rx.recv().await.unwrap_or_else(|| {
+            // 监视线程异常退出也不能让已经授权的会话继续。
+            if self.session.is_some() {
+                Event::Closed
+            } else {
+                Event::Failed
+            }
+        });
+        if !matches!(event, Event::Started(_)) {
+            self.events = None;
+        }
+        event
+    }
+}
+
+/// 选中的一块屏幕。门户的 size 是合成器的逻辑尺寸，和视频的像素尺寸可能不同。
+pub struct Stream {
+    pub node: u32,
+    pub serial: Option<u64>,
+    position: Option<(i32, i32)>,
+    logical: Option<(u32, u32)>,
+    pixels: Mutex<Option<(u32, u32)>>,
+}
+
+impl Stream {
+    fn new(node: u32, props: Dict) -> Self {
+        let logical = props
+            .get("size")
+            .and_then(Variant::get::<(i32, i32)>)
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| (w as u32, h as u32));
+        Self {
+            node,
+            serial: props.get("pipewire-serial").and_then(Variant::get),
+            position: props.get("position").and_then(Variant::get),
+            logical,
+            pixels: Mutex::default(),
+        }
+    }
+
+    pub fn set_pixels(&self, size: (u32, u32)) {
+        if self.logical.is_none() {
+            *self.pixels.lock().unwrap() = Some(size);
+        }
+    }
+
+    pub fn size(&self) -> Option<(u32, u32)> {
+        self.logical.or_else(|| *self.pixels.lock().unwrap())
+    }
+}
+
+pub struct Session {
+    /// 采集线程的共享范围：两个会话的第 0 块屏幕可能根本不是同一块
+    pub id: u64,
+    bus: DBusConnection,
+    pub handle: ObjectPath,
+    pub streams: Vec<Stream>,
+    pub devices: u32,
+    pub embedded: bool,
+}
+
+impl Session {
+    pub fn displays(&self) -> Vec<DisplayInfo> {
+        let mut right = 0;
         self.streams
             .iter()
             .enumerate()
-            .filter_map(|(index, stream)| {
-                let (width, height) = stream.size()?;
-                let (x, y) = stream.position().unwrap_or_default();
-                Some(DisplayInfo {
-                    index: u8::try_from(index).ok()?,
-                    name: stream
-                        .id()
-                        .map_or_else(|| format!("Wayland {}", index + 1), ToOwned::to_owned),
+            .map(|(i, s)| {
+                // size 是可选的，第一帧到来前用占位尺寸，之后由会话的显示器检查更新。
+                let (width, height) = s.size().unwrap_or((1, 1));
+                let (x, y) = s.position.unwrap_or((right, 0));
+                right = x.saturating_add(width as i32);
+                DisplayInfo {
+                    index: i as u8,
+                    name: format!("Wayland {}", i + 1),
                     x,
                     y,
-                    width: u32::try_from(width).ok()?,
-                    height: u32::try_from(height).ok()?,
-                    primary: index == 0,
-                })
+                    width,
+                    height,
+                    primary: i == 0,
+                }
             })
             .collect()
     }
 
-    pub(crate) fn pipewire(&self, index: u8) -> Result<(u32, OwnedFd)> {
-        let stream = self
-            .streams
-            .get(usize::from(index))
-            .ok_or_else(|| anyhow!("Wayland display {index} is no longer available"))?;
-        let fd = self
-            .runtime
-            .block_on(
-                self.screencast
-                    .open_pipe_wire_remote(&self.session, Default::default()),
-            )
-            .context("opening the Wayland PipeWire remote")?;
-        Ok((stream.pipe_wire_node_id(), fd))
+    /// 每次开管线都拿一条新的 PipeWire 连接，不能把同一个套接字交给两个 pw_core。
+    pub fn remote(&self) -> Result<OwnedFd> {
+        let (reply, fds) = self.bus.call_with_unix_fd_list_sync(
+            Some(BUS),
+            PATH,
+            CAST,
+            "OpenPipeWireRemote",
+            Some(&(&self.handle, Dict::new()).to_variant()),
+            None,
+            DBusCallFlags::NONE,
+            5000,
+            gio::UnixFDList::NONE,
+            gio::Cancellable::NONE,
+        )?;
+        let (Handle(index),) = reply.get().context("invalid PipeWire handle")?;
+        ensure!(index >= 0 && index < fds.length(), "missing PipeWire fd");
+        // g_unix_fd_list_get 返回独立的副本，调用方拥有。
+        Ok(unsafe { OwnedFd::from_raw_fd(fds.get(index)?) })
     }
 
-    fn apply(&self, events: &[InputEvent], display: &DisplayInfo) -> Result<()> {
-        self.runtime.block_on(async {
-            for event in events {
-                match event {
-                    InputEvent::MouseMove { x, y, .. } => {
-                        let stream = self.stream(display.index)?;
-                        let px = f64::from(x.clamp(0.0, 1.0))
-                            * f64::from(display.width.saturating_sub(1));
-                        let py = f64::from(y.clamp(0.0, 1.0))
-                            * f64::from(display.height.saturating_sub(1));
-                        self.remote
-                            .notify_pointer_motion_absolute(
-                                &self.session,
-                                stream.pipe_wire_node_id(),
-                                px,
-                                py,
-                                Default::default(),
-                            )
-                            .await?;
-                    }
-                    InputEvent::MouseDelta { dx, dy } => {
-                        self.remote
-                            .notify_pointer_motion(
-                                &self.session,
-                                f64::from(*dx),
-                                f64::from(*dy),
-                                Default::default(),
-                            )
-                            .await?;
-                    }
-                    InputEvent::MouseButton { button, down } if button.is_known() => {
-                        self.remote
-                            .notify_pointer_button(
-                                &self.session,
-                                button_code(*button),
-                                key_state(*down),
-                                Default::default(),
-                            )
-                            .await?;
-                    }
-                    InputEvent::Wheel { dx, dy } => {
-                        if *dx != 0 || *dy != 0 {
-                            // Airhand 的正 y 是向上；portal 的连续轴正 y 是向下。
-                            self.remote
-                                .notify_pointer_axis(
-                                    &self.session,
-                                    f64::from(*dx),
-                                    -f64::from(*dy),
-                                    NotifyPointerAxisOptions::default().set_finish(true),
-                                )
-                                .await?;
-                        }
-                    }
-                    InputEvent::Key { code, down } => {
-                        if let Some(code) = evdev::lookup(code) {
-                            self.remote
-                                .notify_keyboard_keycode(
-                                    &self.session,
-                                    i32::from(code),
-                                    key_state(*down),
-                                    Default::default(),
-                                )
-                                .await?;
-                        }
-                    }
-                    InputEvent::Text { text } => {
-                        for ch in text.chars().filter_map(keysym) {
-                            for state in [KeyState::Pressed, KeyState::Released] {
-                                self.remote
-                                    .notify_keyboard_keysym(
-                                        &self.session,
-                                        ch as i32,
-                                        state,
-                                        Default::default(),
-                                    )
-                                    .await?;
-                            }
-                        }
-                    }
-                    // release_all 由 WaylandInjector 根据自己记录的按键和按钮展开。
-                    InputEvent::ReleaseAll
-                    | InputEvent::Touch { .. }
-                    | InputEvent::System { .. }
-                    | InputEvent::Gamepad { .. }
-                    | InputEvent::GamepadRemoved { .. }
-                    | InputEvent::MouseButton { .. } => {}
-                }
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-    }
-
-    fn stream(&self, index: u8) -> Result<&Stream> {
-        self.streams
-            .get(usize::from(index))
-            .ok_or_else(|| anyhow!("Wayland display {index} is no longer available"))
-    }
-
-    fn close(&self) {
-        if let Err(error) = self.runtime.block_on(self.session.close()) {
-            tracing::debug!("closing the Wayland portal session failed: {error}");
-        }
+    /// 只在注入线程上等返回，避免长文本向总线无限排队。
+    pub fn notify(&self, method: &str, params: Variant) -> Result<()> {
+        call(&self.bus, DESKTOP, method, params)?;
+        Ok(())
     }
 }
 
-pub(crate) fn session() -> Result<Arc<PortalSession>> {
-    let mut portal = PORTAL.lock().unwrap();
-    if let Some(session) = portal.session.as_ref() {
-        return Ok(session.clone());
-    }
-    if let Some(failure) = portal.failure.as_ref() {
-        bail!("{}", failure.detail);
-    }
-    match PortalSession::open() {
-        Ok(session) => {
-            let session = Arc::new(session);
-            portal.session = Some(session.clone());
-            Ok(session)
-        }
-        Err(error) => {
-            let detail = format!("{error:#}");
-            portal.failure = Some(PortalFailure {
-                detail: detail.clone(),
-                permission: true,
-            });
-            bail!("{detail}")
-        }
-    }
+fn call(bus: &DBusConnection, interface: &str, method: &str, params: Variant) -> Result<Variant> {
+    bus.call_sync(
+        Some(BUS),
+        PATH,
+        interface,
+        method,
+        Some(&params),
+        None,
+        DBusCallFlags::NONE,
+        3000,
+        gio::Cancellable::NONE,
+    )
+    .with_context(|| format!("{interface}.{method}"))
 }
 
-pub(crate) fn displays() -> Result<Vec<DisplayInfo>> {
-    Ok(session()?.displays())
+fn property(bus: &DBusConnection, interface: &str, name: &str) -> Option<u32> {
+    let (v,) = call(
+        bus,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        (interface, name).to_variant(),
+    )
+    .ok()?
+    .get::<(Variant,)>()?;
+    v.get()
 }
 
-/// 新的控制会话可以重新触发一次授权；同一会话里的显示器轮询不会反复弹系统对话框。
-pub(crate) fn begin_session() {
-    let mut portal = PORTAL.lock().unwrap();
-    if portal.leases == 0 && portal.session.is_none() {
-        portal.failure = None;
-    }
-    portal.leases = portal.leases.saturating_add(1);
-}
-
-pub(crate) fn end_session() {
-    let retired = {
-        let mut portal = PORTAL.lock().unwrap();
-        portal.leases = portal.leases.saturating_sub(1);
-        if portal.leases != 0 {
-            return;
-        }
-        portal.failure = None;
-        portal.session.take()
-    };
-    if let Some(session) = retired {
-        // PortalSession owns a Tokio runtime. Dropping it from the host's Tokio task would panic;
-        // closing and dropping on a plain thread also releases the desktop's sharing indicator.
-        let _ = std::thread::Builder::new()
-            .name("airhand-portal-close".into())
-            .spawn(move || {
-                session.close();
-                drop(session);
-            });
-    }
-}
-
-pub(crate) fn permission_missing() -> bool {
-    PORTAL
-        .lock()
-        .unwrap()
-        .failure
-        .as_ref()
-        .is_some_and(|failure| failure.permission)
-}
-
-pub(crate) fn invalidate(session: &Arc<PortalSession>, detail: impl Into<String>) {
-    let mut portal = PORTAL.lock().unwrap();
-    if portal
-        .session
-        .as_ref()
-        .is_some_and(|current| Arc::ptr_eq(current, session))
-    {
-        portal.session = None;
-        portal.failure = Some(PortalFailure {
-            detail: detail.into(),
-            permission: false,
-        });
-    }
-}
-
-pub(crate) struct WaylandInjector {
-    session: Option<Arc<PortalSession>>,
-    keys: std::collections::HashSet<String>,
-    buttons: std::collections::HashSet<MouseButton>,
-}
-
-impl WaylandInjector {
-    pub(crate) fn new() -> Self {
-        Self {
-            session: None,
-            keys: Default::default(),
-            buttons: Default::default(),
-        }
-    }
-
-    pub(crate) fn handle(&mut self, events: &[InputEvent], display: &DisplayInfo) {
-        let mut send = Vec::with_capacity(events.len());
-        for event in events {
-            match event {
-                InputEvent::Key { code, down } => {
-                    if evdev::lookup(code).is_none() {
-                        continue;
-                    }
-                    if (*down && self.keys.insert(code.clone()))
-                        || (!*down && self.keys.remove(code))
-                    {
-                        send.push(event.clone());
-                    }
-                }
-                InputEvent::MouseButton { button, down } if button.is_known() => {
-                    if (*down && self.buttons.insert(*button))
-                        || (!*down && self.buttons.remove(button))
-                    {
-                        send.push(event.clone());
-                    }
-                }
-                InputEvent::ReleaseAll => {
-                    send.extend(self.release_events());
-                }
-                _ => send.push(event.clone()),
-            }
-        }
-        if send.is_empty() {
-            return;
-        }
-        let result = self
-            .ensure()
-            .and_then(|session| session.apply(&send, display));
-        if let Err(error) = result {
-            tracing::warn!("Wayland portal input injection failed: {error:#}");
-            self.session = None;
-        }
-    }
-
-    pub(crate) fn release_all(&mut self) {
-        let events = self.release_events();
-        if events.is_empty() {
-            return;
-        }
-        if let Some(session) = self.session.as_ref()
-            && let Some(display) = session.displays().first()
-            && let Err(error) = session.apply(&events, display)
-        {
-            tracing::warn!("releasing Wayland portal input failed: {error:#}");
-        }
-    }
-
-    fn release_events(&mut self) -> Vec<InputEvent> {
-        let mut events = Vec::with_capacity(self.keys.len() + self.buttons.len());
-        for code in self.keys.drain() {
-            events.push(InputEvent::Key { code, down: false });
-        }
-        events.extend(self.buttons.drain().map(|button| InputEvent::MouseButton {
-            button,
-            down: false,
-        }));
-        events
-    }
-
-    fn ensure(&mut self) -> Result<&Arc<PortalSession>> {
-        if self.session.is_none() {
-            self.session = Some(session()?);
-        }
-        Ok(self.session.as_ref().unwrap())
-    }
-}
-
-fn key_state(down: bool) -> KeyState {
-    if down {
-        KeyState::Pressed
+/// 门户的方法只返回请求路径，真正的结果是 Response 信号。必须先订阅再调用，否则
+/// 不需要用户交互的步骤可能在方法返回前就已经答复。按实际返回的路径匹配。
+async fn request(
+    bus: &DBusConnection,
+    interface: &str,
+    method: &str,
+    params: Variant,
+) -> Result<Option<Dict>> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sub = bus.signal_subscribe(
+        Some(BUS),
+        Some("org.freedesktop.portal.Request"),
+        Some("Response"),
+        None,
+        None,
+        DBusSignalFlags::NONE,
+        move |_, _, path, _, _, args| {
+            let _ = tx.send((path.to_owned(), args.clone()));
+        },
+    );
+    let (handle,) = call(bus, interface, method, params)?
+        .get::<(ObjectPath,)>()
+        .context("invalid portal request handle")?;
+    let timeout = glib::timeout_future(Duration::from_secs(if method == "Start" {
+        180
     } else {
-        KeyState::Released
+        30
+    }));
+    tokio::pin!(timeout);
+    let reply = loop {
+        let (path, args) = tokio::select! {
+            _ = &mut timeout => bail!("{interface}.{method} timed out"),
+            r = rx.recv() => r.context("lost the portal request")?,
+        };
+        if path == handle.as_str() {
+            break args;
+        }
+    };
+    bus.signal_unsubscribe(sub);
+    let (status, results) = reply
+        .get::<(u32, Dict)>()
+        .context("invalid portal response")?;
+    match status {
+        0 => Ok(Some(results)),
+        1 => Ok(None),
+        _ => bail!("{interface}.{method} failed (response {status})"),
     }
 }
 
-fn button_code(button: MouseButton) -> i32 {
-    match button {
-        MouseButton::Left => 0x110,
-        MouseButton::Right => 0x111,
-        MouseButton::Middle => 0x112,
-        MouseButton::Back => 0x113,
-        MouseButton::Forward => 0x114,
-        MouseButton::Unknown(_) => 0,
-    }
+fn token() -> Variant {
+    format!("airhand_{:016x}", rand::random::<u64>()).to_variant()
 }
 
-fn keysym(ch: char) -> Option<u32> {
-    Some(match ch {
-        '\r' | '\n' => 0xff0d,
-        '\t' => 0xff09,
-        '\u{8}' => 0xff08,
-        ch if ch.is_control() => return None,
-        ch if matches!(ch as u32, 0x20..=0x7e | 0xa0..=0xff) => ch as u32,
-        ch => 0x0100_0000 | ch as u32,
-    })
+async fn run(
+    tx: &mpsc::UnboundedSender<Event>,
+    view_only: bool,
+    controller: Option<[u8; 32]>,
+) -> Result<()> {
+    gstreamer::init()?;
+    ensure!(
+        gstreamer::ElementFactory::find("pipewiresrc").is_some(),
+        "install gstreamer1.0-pipewire"
+    );
+    let address =
+        gio::dbus_address_get_for_bus_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+    let bus = DBusConnection::for_address_sync(
+        &address,
+        DBusConnectionFlags::AUTHENTICATION_CLIENT | DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+        None,
+        gio::Cancellable::NONE,
+    )?;
+    let (closed, mut end) = mpsc::unbounded_channel();
+    let lost = closed.clone();
+    bus.connect_closed(move |_, _, _| {
+        let _ = lost.send(());
+    });
+    let lost = closed.clone();
+    bus.signal_subscribe(
+        Some("org.freedesktop.DBus"),
+        Some("org.freedesktop.DBus"),
+        Some("NameOwnerChanged"),
+        Some("/org/freedesktop/DBus"),
+        Some(BUS),
+        DBusSignalFlags::NONE,
+        move |_, _, _, _, _, args| {
+            if let Some((_, old, _)) = args.get::<(String, String, String)>()
+                && !old.is_empty()
+            {
+                let _ = lost.send(());
+            }
+        },
+    );
+    let result = tokio::select! {
+        biased;
+        _ = tx.closed() => Ok(()),
+        _ = end.recv() => { let _ = tx.send(Event::Closed); Ok(()) },
+        r = share(&bus, closed, view_only, controller) => match r {
+            Ok(Some(session)) => {
+                let handle = session.handle.clone();
+                let _ = tx.send(Event::Started(Arc::new(session)));
+                tokio::select! {
+                    _ = end.recv() => { let _ = tx.send(Event::Closed); }
+                    _ = tx.closed() => {
+                        let _ = bus.call_sync(Some(BUS), &handle, SESSION, "Close", None, None,
+                            DBusCallFlags::NONE, 1000, gio::Cancellable::NONE);
+                    }
+                }
+                Ok(())
+            }
+            Ok(None) => { let _ = tx.send(Event::Closed); Ok(()) }
+            Err(e) => Err(e),
+        },
+    };
+    // 私有连接：门户随总线名字的消失回收所有未完成的 Request 和 Session。
+    let _ = bus.close_sync(gio::Cancellable::NONE);
+    result
+}
+
+async fn share(
+    bus: &DBusConnection,
+    closed: mpsc::UnboundedSender<()>,
+    view_only: bool,
+    controller: Option<[u8; 32]>,
+) -> Result<Option<Session>> {
+    let devices = if view_only {
+        0 // 只打开 ScreenCast，不请求键鼠权限。
+    } else {
+        property(bus, DESKTOP, "AvailableDeviceTypes").unwrap_or(0) & (KEYBOARD | POINTER)
+    };
+    let interface = if devices == 0 { CAST } else { DESKTOP };
+    let embedded = property(bus, CAST, "AvailableCursorModes").unwrap_or(0) & EMBEDDED != 0;
+    let create = HashMap::from([("session_handle_token", token()), ("handle_token", token())]);
+    let Some(result) = request(bus, interface, "CreateSession", (create,).to_variant()).await?
+    else {
+        return Ok(None);
+    };
+    // 规范里 session_handle 是字符串，之后的调用用对象路径（o）。
+    let handle = ObjectPath::try_from(
+        result
+            .get("session_handle")
+            .and_then(Variant::str)
+            .context("missing portal session handle")?,
+    )?;
+    bus.signal_subscribe(
+        Some(BUS),
+        Some(SESSION),
+        Some("Closed"),
+        Some(&handle),
+        None,
+        DBusSignalFlags::NONE,
+        move |_, _, _, _, _, _| {
+            let _ = closed.send(());
+        },
+    );
+    // 组合会话仅由 RemoteDesktop v2+ 管理持久授权，不能用于只看会话。
+    let restore_key = controller
+        .filter(|_| devices != 0 && property(bus, DESKTOP, "version").unwrap_or(0) >= 2)
+        .map(|key| airhand_link::secure::hex(&key));
+    if devices != 0 {
+        let mut options =
+            HashMap::from([("types", devices.to_variant()), ("handle_token", token())]);
+        if let Some(key) = &restore_key {
+            options.insert("persist_mode", 2u32.to_variant());
+            if let Some(token) = crate::config::wayland_restore_token(key) {
+                options.insert("restore_token", token.to_variant());
+            }
+        }
+        if request(
+            bus,
+            DESKTOP,
+            "SelectDevices",
+            (&handle, options).to_variant(),
+        )
+        .await?
+        .is_none()
+        {
+            return Ok(None);
+        }
+    }
+    let mut options = HashMap::from([
+        ("types", 1u32.to_variant()), // 只选显示器，不要窗口或虚拟屏
+        ("multiple", true.to_variant()),
+        ("handle_token", token()),
+    ]);
+    if embedded {
+        options.insert("cursor_mode", EMBEDDED.to_variant());
+    }
+    if request(bus, CAST, "SelectSources", (&handle, options).to_variant())
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let options = HashMap::from([("handle_token", token())]);
+    let Some(result) =
+        request(bus, interface, "Start", (&handle, "", options).to_variant()).await?
+    else {
+        return Ok(None);
+    };
+    if let Some(key) = restore_key {
+        // 恢复令牌只能使用一次，成功后换成门户返回的新令牌。
+        let next = result.get("restore_token").and_then(Variant::str);
+        if let Err(e) = crate::config::save_wayland_restore_token(&key, next) {
+            tracing::warn!("cannot save Wayland portal authorization: {e}");
+        }
+    }
+    let streams = result
+        .get("streams")
+        .and_then(Variant::get::<Vec<(u32, Dict)>>)
+        .context("missing PipeWire streams")?;
+    ensure!(
+        !streams.is_empty() && streams.len() <= 256,
+        "invalid number of PipeWire streams"
+    );
+    let session = Session {
+        id: super::capture::next_source(),
+        bus: bus.clone(),
+        handle,
+        embedded,
+        devices: devices
+            & result
+                .get("devices")
+                .and_then(Variant::get::<u32>)
+                .unwrap_or(0),
+        streams: streams
+            .into_iter()
+            .map(|(node, props)| Stream::new(node, props))
+            .collect(),
+    };
+    tracing::info!(
+        screens = session.streams.len(),
+        devices = session.devices,
+        embedded,
+        "Wayland desktop shared"
+    );
+    Ok(Some(session))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portal_geometry_is_logical_and_optional() {
+        let props = Dict::from([
+            ("position".into(), (-1280, 0).to_variant()),
+            ("size".into(), (1280, 720).to_variant()),
+            ("pipewire-serial".into(), 9001u64.to_variant()),
+        ]);
+        let stream = Stream::new(47, props);
+        stream.set_pixels((2560, 1440));
+        assert_eq!(stream.position, Some((-1280, 0)));
+        assert_eq!(stream.size(), Some((1280, 720)));
+        assert_eq!(stream.serial, Some(9001));
+        let other = Stream::new(51, Dict::new());
+        assert_eq!(other.size(), None);
+        other.set_pixels((1920, 1080));
+        assert_eq!(other.size(), Some((1920, 1080)));
+    }
+
+    /// 需要支持 ScreenCast 的桌面和本机授权。只读一帧，不操作键鼠。
+    #[tokio::test]
+    #[ignore]
+    async fn wayland_capture() {
+        let mut portal = Portal::new(Vec::new(), false);
+        portal.confirmed(false, None);
+        let Event::Started(session) = portal.next().await else {
+            panic!("no portal session")
+        };
+        println!(
+            "shared: {:?}, devices: {}",
+            session.displays(),
+            session.devices
+        );
+        let source = crate::host::capture::Source::Wayland(session, 0);
+        let sub = source.subscribe(30, 0, false);
+        let slot = sub.slot();
+        slot.wait_change(0, u64::MAX, Duration::from_secs(10), false);
+        let (_, frame) = slot
+            .try_newer(0, false)
+            .unwrap_or_else(|| panic!("no frame: {:?}", slot.error()));
+        assert_eq!(
+            frame.pixels().unwrap().len(),
+            frame.width as usize * frame.height as usize * 4
+        );
+        println!(
+            "{}x{} {:?}",
+            frame.width,
+            frame.height,
+            slot.cursor().visibility
+        );
+    }
 }

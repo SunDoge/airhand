@@ -1,5 +1,7 @@
 //! 被控端服务：保持与服务器的连接（自动重连、取回原控制码），并为每个控制端请求启动会话。
 
+#[cfg(windows)]
+mod application;
 pub(crate) mod audio;
 pub mod capture;
 pub(crate) mod clock;
@@ -68,7 +70,7 @@ pub(crate) fn dpi_aware<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// 被控端缺少的系统权限：`(屏幕采集, 输入控制)`，true = 缺少。macOS 与 Wayland 需要用户授权。
+/// 整个被控端缺少的系统权限：`(屏幕与系统录音, 辅助功能)`，true = 缺少。Wayland 的授权是每会话独立的。
 pub(crate) fn missing_permissions() -> (bool, bool) {
     #[cfg(target_os = "macos")]
     {
@@ -77,10 +79,6 @@ pub(crate) fn missing_permissions() -> (bool, bool) {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        #[cfg(target_os = "linux")]
-        if x11::is_wayland_session() && wayland::permission_missing() {
-            return (true, true);
-        }
         (false, false)
     }
 }
@@ -153,10 +151,6 @@ pub(crate) fn missing_permission(e: &anyhow::Error) -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        #[cfg(target_os = "linux")]
-        if x11::is_wayland_session() {
-            return wayland::permission_missing();
-        }
         let _ = e;
         false
     }

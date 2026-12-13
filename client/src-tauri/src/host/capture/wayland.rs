@@ -1,323 +1,171 @@
-//! xdg-desktop-portal ScreenCast 的 PipeWire 画面采集。
+//! 只从桌面门户给的 PipeWire 连接、指定的节点读。appsink 只留最新帧，不在 GStreamer
+//! 里按播放时间排队。合成器能画光标时直接让它画，两种订阅共用同一帧。
 
-use std::{
-    cell::RefCell,
-    io::Cursor,
-    rc::Rc,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use airhand_proto::session::CursorVisibility;
-use anyhow::{Context, Result, anyhow, bail};
-use pipewire as pw;
-use pw::{properties::properties, spa};
+use anyhow::{Context, Result, bail, ensure};
+use gstreamer as gst;
+use gstreamer_app::AppSink;
+use gstreamer_video::{VideoFrameRef, VideoInfo, prelude::*};
 
-use super::{CaptureUpdate, Capturer, FramePool};
-use crate::host::wayland::PortalSession;
+use super::{CaptureUpdate, Capturer, CursorVisibility, Frame, FramePool};
+use crate::host::wayland::Session;
 
-struct RawFrame {
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>,
-    captured: Instant,
+pub struct PipeWireCapturer {
+    pipeline: gst::Pipeline,
+    sink: AppSink,
+    // pipewiresrc 借用 fd（内部 dup），到管线停下之后才关。
+    _remote: OwnedFd,
+    session: Arc<Session>,
+    index: usize,
+    first: Option<gst::Sample>,
+    last: Option<Arc<Frame>>,
+    drawing: bool,
 }
 
-#[derive(Default)]
-struct Pending {
-    frame: Option<RawFrame>,
-    error: Option<String>,
-}
-
-struct UserData {
-    format: spa::param::video::VideoInfoRaw,
-    pending: Rc<RefCell<Pending>>,
-}
-
-pub(super) struct WaylandCapturer {
-    // 这些对象按依赖顺序释放：listener -> stream -> core -> context -> mainloop。
-    _listener: pw::stream::StreamListener<UserData>,
-    _stream: pw::stream::StreamRc,
-    _core: pw::core::CoreRc,
-    _context: pw::context::ContextRc,
-    mainloop: pw::main_loop::MainLoopRc,
-    portal: Arc<PortalSession>,
-    pending: Rc<RefCell<Pending>>,
-    cursor_announced: bool,
-}
-
-impl WaylandCapturer {
-    pub(super) fn open(index: u8) -> Result<Self> {
-        let portal = crate::host::wayland::session()?;
-        let display = portal
-            .displays()
-            .into_iter()
-            .find(|display| display.index == index)
-            .ok_or_else(|| anyhow!("Wayland display {index} is no longer available"))?;
-        let (node, fd) = match portal.pipewire(index) {
-            Ok(remote) => remote,
-            Err(error) => {
-                crate::host::wayland::invalidate(&portal, format!("{error:#}"));
-                return Err(error);
-            }
+impl PipeWireCapturer {
+    pub fn open(session: &Arc<Session>, index: u8) -> Result<Self> {
+        let index = index as usize;
+        let stream = session.streams.get(index).context("screen not shared")?;
+        let remote = session.remote()?;
+        let src = gst::ElementFactory::make("pipewiresrc")
+            .property("fd", remote.as_raw_fd())
+            .build()
+            .context("install gstreamer1.0-pipewire")?;
+        // 新版门户给的不复用的 object.serial 优先；旧版的 path 是节点 ID，不是 serial。
+        if let Some(serial) = stream.serial
+            && src.has_property("target-object", None)
+        {
+            src.set_property("target-object", serial.to_string());
+        } else {
+            src.set_property("path", stream.node.to_string());
+        }
+        let (pipeline, sink) = pipeline(&src)?;
+        let mut cap = Self {
+            pipeline,
+            sink,
+            _remote: remote,
+            session: session.clone(),
+            index,
+            first: None,
+            last: None,
+            drawing: false,
         };
+        cap.pipeline.set_state(gst::State::Playing)?;
+        // 协商失败常常是异步的。收到第一帧才算打开成功，持续失败由 capture_loop 报告。
+        cap.first = Some(
+            cap.pull(Duration::from_secs(5))?
+                .context("no frames from PipeWire")?,
+        );
+        Ok(cap)
+    }
 
-        pw::init();
-        let mainloop =
-            pw::main_loop::MainLoopRc::new(None).context("creating the PipeWire main loop")?;
-        let context = pw::context::ContextRc::new(&mainloop, None)
-            .context("creating the PipeWire context")?;
-        let core = context
-            .connect_fd_rc(fd, None)
-            .context("connecting to the portal PipeWire remote")?;
-        let stream = pw::stream::StreamRc::new(
-            core.clone(),
-            "Airhand Wayland screen capture",
-            properties! {
-                *pw::keys::MEDIA_TYPE => "Video",
-                *pw::keys::MEDIA_CATEGORY => "Capture",
-                *pw::keys::MEDIA_ROLE => "Screen",
-            },
-        )
-        .context("creating the PipeWire capture stream")?;
-
-        let pending = Rc::new(RefCell::new(Pending::default()));
-        let listener = stream
-            .add_local_listener_with_user_data(UserData {
-                format: Default::default(),
-                pending: pending.clone(),
-            })
-            .state_changed(|_, data, _, state| {
-                if let pw::stream::StreamState::Error(error) = state {
-                    data.pending.borrow_mut().error = Some(error);
+    fn pull(&self, timeout: Duration) -> Result<Option<gst::Sample>> {
+        let sample = self
+            .sink
+            .try_pull_sample(gst::ClockTime::from_nseconds(timeout.as_nanos() as u64));
+        if let Some(bus) = self.pipeline.bus() {
+            while let Some(message) = bus.pop() {
+                match message.view() {
+                    gst::MessageView::Error(e) => bail!("PipeWire capture: {}", e.error()),
+                    gst::MessageView::Eos(_) => bail!("the PipeWire stream ended"),
+                    _ => {}
                 }
-            })
-            .param_changed(|_, data, id, param| {
-                if id != spa::param::ParamType::Format.as_raw() {
-                    return;
-                }
-                let Some(param) = param else { return };
-                if spa::param::format_utils::parse_format(param).is_ok_and(|(ty, subtype)| {
-                    ty == spa::param::format::MediaType::Video
-                        && subtype == spa::param::format::MediaSubtype::Raw
-                }) && let Err(error) = data.format.parse(param)
-                {
-                    data.pending.borrow_mut().error =
-                        Some(format!("can't parse the PipeWire video format: {error:?}"));
-                }
-            })
-            .process(|stream, data| {
-                let Some(mut buffer) = stream.dequeue_buffer() else {
-                    return;
-                };
-                let Some(plane) = buffer.datas_mut().first_mut() else {
-                    return;
-                };
-                match copy_frame(data.format, plane) {
-                    Ok(frame) => data.pending.borrow_mut().frame = Some(frame),
-                    Err(error) => data.pending.borrow_mut().error = Some(error.to_string()),
-                }
-            })
-            .register()
-            .context("registering the PipeWire stream listener")?;
-
-        let values = format_params(display.width, display.height)?;
-        let mut params = [spa::pod::Pod::from_bytes(&values)
-            .ok_or_else(|| anyhow!("building the PipeWire format parameter"))?];
-        stream
-            .connect(
-                spa::utils::Direction::Input,
-                Some(node),
-                pw::stream::StreamFlags::AUTOCONNECT
-                    | pw::stream::StreamFlags::MAP_BUFFERS
-                    | pw::stream::StreamFlags::DONT_RECONNECT,
-                &mut params,
-            )
-            .context("connecting the PipeWire screen stream")?;
-
-        Ok(Self {
-            _listener: listener,
-            _stream: stream,
-            _core: core,
-            _context: context,
-            mainloop,
-            portal,
-            pending,
-            cursor_announced: false,
-        })
+            }
+        }
+        Ok(sample)
     }
 }
 
-impl Capturer for WaylandCapturer {
+impl Drop for PipeWireCapturer {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+impl Capturer for PipeWireCapturer {
     fn next(
         &mut self,
         timeout: Duration,
         pool: &mut FramePool,
-        _draw: bool,
+        draw: bool,
     ) -> Result<CaptureUpdate> {
-        self.mainloop
-            .loop_()
-            .iterate(pw::loop_::Timeout::Finite(timeout));
-        let mut pending = self.pending.borrow_mut();
-        if let Some(error) = pending.error.take() {
-            crate::host::wayland::invalidate(&self.portal, error.clone());
-            bail!("the Wayland PipeWire stream failed ({error})");
+        let mut update = CaptureUpdate::default();
+        let sample = match self.first.take() {
+            Some(first) => Some(first),
+            None => self.pull(timeout)?,
+        };
+        if let Some(sample) = sample {
+            let frame = copy_frame(&sample, pool)?;
+            self.session.streams[self.index].set_pixels((frame.width, frame.height));
+            update.cursor_visibility = Some(if self.session.embedded {
+                CursorVisibility::InFrame
+            } else {
+                CursorVisibility::Shown
+            });
+            self.last = Some(frame.clone());
+            update.frame = Some(frame);
         }
-        let frame = pending.frame.take().map(|raw| {
-            let mut frame = pool.checkout(raw.width, raw.height);
-            let target = Arc::get_mut(&mut frame).expect("newly checked out frame is unique");
-            target.pixels_mut().copy_from_slice(&raw.pixels);
-            target.captured = raw.captured;
-            pool.keep(&frame);
-            frame
-        });
-        let cursor_visibility = (!self.cursor_announced).then_some(CursorVisibility::Shown);
-        self.cursor_announced = true;
-        Ok(CaptureUpdate {
-            frame,
-            cursor_visibility,
-            ..CaptureUpdate::default()
-        })
+        if draw && (!self.drawing || update.frame.is_some()) {
+            update.drawn = self.last.clone();
+        }
+        self.drawing = draw;
+        Ok(update)
     }
 }
 
-fn format_params(width: u32, height: u32) -> Result<Vec<u8>> {
-    let object = spa::pod::object!(
-        spa::utils::SpaTypes::ObjectParamFormat,
-        spa::param::ParamType::EnumFormat,
-        spa::pod::property!(
-            spa::param::format::FormatProperties::MediaType,
-            Id,
-            spa::param::format::MediaType::Video
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::MediaSubtype,
-            Id,
-            spa::param::format::MediaSubtype::Raw
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            spa::param::video::VideoFormat::BGRx,
-            spa::param::video::VideoFormat::BGRx,
-            spa::param::video::VideoFormat::BGRA,
-            spa::param::video::VideoFormat::RGBx,
-            spa::param::video::VideoFormat::RGBA
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoSize,
-            Choice,
-            Range,
-            Rectangle,
-            spa::utils::Rectangle { width, height },
-            spa::utils::Rectangle {
-                width: 1,
-                height: 1
-            },
-            spa::utils::Rectangle {
-                width: 16_384,
-                height: 16_384
-            }
-        )
+fn pipeline(src: &gst::Element) -> Result<(gst::Pipeline, AppSink)> {
+    let pipeline = gst::Pipeline::new();
+    let convert = gst::ElementFactory::make("videoconvert").build()?;
+    let caps = gst::Caps::builder("video/x-raw")
+        .field("format", gst::List::new(["BGRx", "BGRA"]))
+        .build();
+    let sink = AppSink::builder()
+        .caps(&caps)
+        .max_buffers(1)
+        .drop(true)
+        .sync(false)
+        .enable_last_sample(false)
+        .wait_on_eos(false)
+        .build();
+    let elements = [src, &convert, sink.upcast_ref()];
+    pipeline.add_many(elements)?;
+    gst::Element::link_many(elements)?;
+    Ok((pipeline, sink))
+}
+
+/// 用 VideoFrame 映射，不能假设 PipeWire 的行步长等于宽度乘四，或第一个像素在缓冲区开头。
+fn copy_frame(sample: &gst::Sample, pool: &mut FramePool) -> Result<Arc<Frame>> {
+    let info = VideoInfo::from_caps(sample.caps().context("missing video caps")?)?;
+    let buffer = sample.buffer().context("missing video buffer")?;
+    let image = VideoFrameRef::from_buffer_ref_readable(buffer, &info)?;
+    let (w, h) = (image.width(), image.height());
+    let row = w as usize * 4;
+    let stride = usize::try_from(image.plane_stride()[0])?;
+    ensure!(
+        w > 0 && h > 0 && stride >= row,
+        "invalid PipeWire frame dimensions"
     );
-    Ok(spa::pod::serialize::PodSerializer::serialize(
-        Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(object),
-    )
-    .context("serializing the PipeWire format parameter")?
-    .0
-    .into_inner())
-}
-
-fn copy_frame(
-    format: spa::param::video::VideoInfoRaw,
-    plane: &mut spa::buffer::Data,
-) -> Result<RawFrame> {
-    let size = format.size();
-    let (width, height) = (size.width, size.height);
-    if width == 0 || height == 0 {
-        bail!("the PipeWire stream has no video format yet");
-    }
-    let pixel_format = format.format();
-    if !matches!(
-        pixel_format,
-        spa::param::video::VideoFormat::BGRx
-            | spa::param::video::VideoFormat::BGRA
-            | spa::param::video::VideoFormat::RGBx
-            | spa::param::video::VideoFormat::RGBA
-    ) {
-        bail!("unsupported PipeWire video format {pixel_format:?}");
-    }
-    let chunk = plane.chunk();
-    let (offset, stride, chunk_size) = (
-        i64::from(chunk.offset()),
-        i64::from(chunk.stride()),
-        usize::try_from(chunk.size()).unwrap_or(usize::MAX),
+    let data = image.plane_data(0)?;
+    ensure!(
+        data.len() >= (h as usize - 1) * stride + row,
+        "incomplete PipeWire frame"
     );
-    if stride == 0 || stride.unsigned_abs() < u64::from(width) * 4 {
-        bail!("invalid PipeWire video stride {stride}");
-    }
-    let data = plane
-        .data()
-        .ok_or_else(|| anyhow!("the PipeWire video buffer is not mapped"))?;
-    let pixels = copy_rows(
-        pixel_format,
-        width,
-        height,
-        data,
-        offset,
-        stride,
-        chunk_size,
-    )?;
-    Ok(RawFrame {
-        width,
-        height,
-        pixels,
-        captured: Instant::now(),
-    })
-}
-
-fn copy_rows(
-    pixel_format: spa::param::video::VideoFormat,
-    width: u32,
-    height: u32,
-    data: &[u8],
-    offset: i64,
-    stride: i64,
-    chunk_size: usize,
-) -> Result<Vec<u8>> {
-    let available = data
-        .len()
-        .min(chunk_size.saturating_add(offset.max(0) as usize));
-    let mut pixels = vec![0; width as usize * height as usize * 4];
-    for y in 0..height as usize {
-        let start = offset + stride * y as i64;
-        let start = usize::try_from(start).context("negative PipeWire row offset")?;
-        let end = start
-            .checked_add(width as usize * 4)
-            .ok_or_else(|| anyhow!("PipeWire row size overflow"))?;
-        if end > available {
-            bail!("the PipeWire video buffer is shorter than its format");
-        }
-        let source = &data[start..end];
-        let target = &mut pixels[y * width as usize * 4..(y + 1) * width as usize * 4];
-        if matches!(
-            pixel_format,
-            spa::param::video::VideoFormat::BGRx | spa::param::video::VideoFormat::BGRA
-        ) {
-            target.copy_from_slice(source);
-        } else {
-            let (source, source_remainder) = source.as_chunks::<4>();
-            let (target, target_remainder) = target.as_chunks_mut::<4>();
-            debug_assert!(source_remainder.is_empty() && target_remainder.is_empty());
-            for (source, target) in source.iter().zip(target) {
-                *target = [source[2], source[1], source[0], source[3]];
-            }
+    let mut frame = pool.checkout(w, h);
+    let f = Arc::get_mut(&mut frame).expect("unique frame");
+    f.captured = Instant::now();
+    let dst = f.pixels_mut();
+    if stride == row {
+        dst.copy_from_slice(&data[..row * h as usize]);
+    } else {
+        for (out, input) in dst.chunks_exact_mut(row).zip(data.chunks(stride)) {
+            out.copy_from_slice(&input[..row]);
         }
     }
-    Ok(pixels)
+    pool.keep(&frame);
+    Ok(frame)
 }
 
 #[cfg(test)]
@@ -325,94 +173,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copies_padded_bgrx_rows_without_padding() {
-        let source = [
-            1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99, 9, 10, 11, 12, 13, 14, 15, 16, 99, 99, 99, 99,
-        ];
-        let pixels = copy_rows(
-            spa::param::video::VideoFormat::BGRx,
-            2,
-            2,
-            &source,
-            0,
-            12,
-            source.len(),
-        )
-        .unwrap();
+    fn converts_to_packed_bgra() {
+        gst::init().unwrap();
+        let src = gst::ElementFactory::make("videotestsrc")
+            .property_from_str("pattern", "red")
+            .property("num-buffers", 1i32)
+            .build()
+            .unwrap();
+        let (pipeline, sink) = pipeline(&src).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(3));
+        pipeline.set_state(gst::State::Null).unwrap();
+        let frame = copy_frame(&sample.unwrap(), &mut FramePool::default()).unwrap();
+        let pixels = frame.pixels().unwrap();
         assert_eq!(
-            pixels,
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            pixels.len(),
+            frame.width as usize * frame.height as usize * 4
         );
-    }
-
-    #[test]
-    fn converts_rgbx_to_bgra_and_handles_bottom_up_rows() {
-        let source = [9, 8, 7, 6, 3, 2, 1, 0];
-        let pixels = copy_rows(
-            spa::param::video::VideoFormat::RGBx,
-            1,
-            2,
-            &source,
-            4,
-            -4,
-            source.len(),
-        )
-        .unwrap();
-        assert_eq!(pixels, [1, 2, 3, 0, 7, 8, 9, 6]);
-    }
-
-    #[test]
-    fn rejects_rows_outside_the_mapped_pipewire_buffer() {
-        let error = copy_rows(
-            spa::param::video::VideoFormat::BGRx,
-            2,
-            2,
-            &[0; 12],
-            0,
-            8,
-            12,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("shorter"));
-    }
-
-    /// 在真实 Wayland 会话中打开、关闭并重新打开屏幕共享，验证两次都能收到首帧。
-    /// `cargo test --lib wayland_portal_capture -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn wayland_portal_capture() {
-        assert!(crate::host::x11::is_wayland_session());
-        for round in 1..=2 {
-            eprintln!("Wayland capture attempt {round}");
-            crate::host::wayland::begin_session();
-            let result = first_frame();
-            crate::host::wayland::end_session();
-            result.unwrap_or_else(|error| panic!("Wayland capture attempt {round}: {error:#}"));
-            if round == 1 {
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }
-    }
-
-    fn first_frame() -> Result<()> {
-        let displays = crate::host::wayland::displays()?;
-        let display = displays
-            .first()
-            .context("the portal returned no displays")?;
-        let mut capture = WaylandCapturer::open(display.index)?;
-        let mut pool = FramePool::default();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            let update = capture.next(Duration::from_millis(250), &mut pool, false)?;
-            if let Some(frame) = update.frame {
-                assert!(frame.width > 0 && frame.height > 0);
-                assert_eq!(
-                    frame.pixels().unwrap().len(),
-                    frame.width as usize * frame.height as usize * 4
-                );
-                return Ok(());
-            }
-        }
-        bail!("the Wayland portal produced no frame within 10 seconds");
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[..3] == [0, 0, 255])
+        );
     }
 }
