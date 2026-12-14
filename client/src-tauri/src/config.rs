@@ -973,6 +973,10 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     if let Some(item) = old.get("paired").filter(|i| i.is_array_of_tables()) {
         doc["paired"] = item.clone();
     }
+    // 原生前端的本机显示偏好：配置文件被误删后也接着用。
+    if let Some(item) = old.get("display").filter(|i| i.is_table()) {
+        doc["display"] = item.clone();
+    }
     // 设备写在最后，前面有自己的说明
     if let Some(item) = old.get("device").filter(|i| i.is_array_of_tables()) {
         doc["device"] = item.clone();
@@ -1154,6 +1158,83 @@ pub fn save_autostart(on: bool) -> Result<()> {
         put_autostart(doc, on);
         Ok(())
     })
+}
+
+/// 原生控制端的本机画面增强等级。Tauri 前端仍使用自己的 localStorage；这个值供不带
+/// WebView 的前端使用，写在同一份仅当前账户可读的 config.toml 中。
+pub(crate) fn display_enhancement() -> String {
+    read_text()
+        .as_deref()
+        .and_then(display_enhancement_in)
+        .unwrap_or_else(|| "off".into())
+}
+
+fn display_enhancement_in(text: &str) -> Option<String> {
+    let doc: DocumentMut = text.parse().ok()?;
+    let value = doc.get("display")?.get("enhancement")?.as_str()?;
+    matches!(value, "off" | "low" | "medium" | "high").then(|| value.to_owned())
+}
+
+pub(crate) fn save_display_enhancement(level: &str) -> Result<()> {
+    anyhow::ensure!(
+        matches!(level, "off" | "low" | "medium" | "high"),
+        "unknown display enhancement level {level:?}"
+    );
+    edit(|doc| {
+        put_display_enhancement(doc, level);
+        Ok(())
+    })
+}
+
+/// Whether native controller frontends should keep a responsive local cursor
+/// when the captured frame already contains the remote cursor.
+pub(crate) fn display_local_cursor() -> bool {
+    read_text()
+        .as_deref()
+        .and_then(display_local_cursor_in)
+        .unwrap_or(true)
+}
+
+fn display_local_cursor_in(text: &str) -> Option<bool> {
+    let doc: DocumentMut = text.parse().ok()?;
+    doc.get("display")?.get("local_cursor")?.as_bool()
+}
+
+pub(crate) fn save_display_local_cursor(enabled: bool) -> Result<()> {
+    edit(|doc| {
+        put_display_local_cursor(doc, enabled);
+        Ok(())
+    })
+}
+
+fn put_display_enhancement(doc: &mut DocumentMut, level: &str) {
+    let item = doc.entry("display").or_insert_with(|| {
+        let mut table = toml_edit::Table::new();
+        table.decor_mut().set_prefix(tr!(
+            "\n# 原生控制端在本机显卡上处理远程画面的显示偏好\n",
+            "\n# Local GPU display preferences for native controller frontends\n"
+        ));
+        Item::Table(table)
+    });
+    if !item.is_table() {
+        *item = Item::Table(toml_edit::Table::new());
+    }
+    item["enhancement"] = toml_edit::value(level);
+}
+
+fn put_display_local_cursor(doc: &mut DocumentMut, enabled: bool) {
+    let item = doc.entry("display").or_insert_with(|| {
+        let mut table = toml_edit::Table::new();
+        table.decor_mut().set_prefix(tr!(
+            "\n# 原生控制端在本机显示远程画面的偏好\n",
+            "\n# Local display preferences for native controller frontends\n"
+        ));
+        Item::Table(table)
+    });
+    if !item.is_table() {
+        *item = Item::Table(toml_edit::Table::new());
+    }
+    item["local_cursor"] = toml_edit::value(enabled);
 }
 
 /// macOS：还没有按默认打开过登录时自动启动（配置文件里还没有 `autostart`）。
@@ -1982,6 +2063,51 @@ mod tests {
     }
 
     #[test]
+    fn native_display_enhancement_roundtrips_and_survives_regeneration() {
+        let mut doc: DocumentMut = template().parse().unwrap();
+        put_display_enhancement(&mut doc, "medium");
+        let text = doc.to_string();
+        assert_eq!(display_enhancement_in(&text).as_deref(), Some("medium"));
+        assert_eq!(text.matches("[display]").count(), 1);
+
+        put_display_enhancement(&mut doc, "high");
+        let text = doc.to_string();
+        assert_eq!(display_enhancement_in(&text).as_deref(), Some("high"));
+        assert_eq!(text.matches("[display]").count(), 1);
+
+        let regenerated = regenerate(Some(&text)).unwrap().to_string();
+        assert_eq!(
+            display_enhancement_in(&regenerated).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            display_enhancement_in("[display]\nenhancement = \"bad\""),
+            None
+        );
+        assert_eq!(display_enhancement_in("[display"), None);
+    }
+
+    #[test]
+    fn native_local_cursor_roundtrips_and_survives_regeneration() {
+        let mut doc: DocumentMut = template().parse().unwrap();
+        put_display_local_cursor(&mut doc, false);
+        let text = doc.to_string();
+        assert_eq!(display_local_cursor_in(&text), Some(false));
+        assert_eq!(text.matches("[display]").count(), 1);
+
+        put_display_enhancement(&mut doc, "medium");
+        put_display_local_cursor(&mut doc, true);
+        let text = doc.to_string();
+        assert_eq!(display_local_cursor_in(&text), Some(true));
+        assert_eq!(display_enhancement_in(&text).as_deref(), Some("medium"));
+
+        let regenerated = regenerate(Some(&text)).unwrap().to_string();
+        assert_eq!(display_local_cursor_in(&regenerated), Some(true));
+        assert_eq!(display_local_cursor_in("[display]\nlocal_cursor = 1"), None);
+        assert_eq!(display_local_cursor_in("[display"), None);
+    }
+
+    #[test]
     fn fingerprint_check_matches_the_parser() {
         let hex = "ab".repeat(32);
         for s in [
@@ -2309,6 +2435,11 @@ mod tests {
             mouse: None,
             swap_ctrl_command: false,
             host_key: None,
+            clipboard_sync: true,
+            audio_enabled: true,
+            mic_enabled: false,
+            av_sync_enabled: false,
+            view_original: false,
         }
     }
 
@@ -2616,6 +2747,8 @@ mod tests {
             secret: [3; 16],
         };
         save_code(Some(code)).unwrap();
+        save_display_enhancement("high").unwrap();
+        save_display_local_cursor(false).unwrap();
         let mut d = device("482913");
         save_devices(&crate::devices::for_file(vec![d.clone()]).unwrap()).unwrap();
         assert_eq!(crate::devices::load(), vec![d.clone()]);
@@ -2632,6 +2765,8 @@ mod tests {
         let text = read_text().unwrap();
         assert!(text.starts_with("# Airhand"));
         assert_eq!(parse(&text).unwrap().code(), Some(code));
+        assert_eq!(display_enhancement(), "high");
+        assert!(!display_local_cursor());
         assert_eq!(crate::devices::load(), vec![d.clone()]);
 
         // 手动给设备起了个名字，然后整个目录被删掉
@@ -2649,6 +2784,8 @@ mod tests {
         wait_for("the directory to be recreated", &|| file.exists());
         assert_eq!(crate::devices::load(), vec![d]);
         assert_eq!(parse(&read_text().unwrap()).unwrap().code(), Some(code));
+        assert_eq!(display_enhancement(), "high");
+        assert!(!display_local_cursor());
         #[cfg(unix)]
         {
             assert_eq!(mode(&file), 0o600);

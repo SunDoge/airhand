@@ -62,6 +62,544 @@ use host::{HostCmd, HostCode, HostService};
 use i18n::Lang;
 use status::StatusHub;
 
+/// Native frontends that reuse Airhand's host/controller core can share the
+/// same encrypted controller identity and saved-device file as the Tauri UI.
+/// Keeping this small facade here avoids duplicating security-sensitive config
+/// handling in every frontend.
+pub mod native_frontend {
+    pub use crate::devices::Device;
+    pub use crate::i18n::Lang;
+
+    use std::sync::Arc;
+
+    use airhand_link::net::LinkConfig;
+    use airhand_link::secure::Identity;
+
+    /// Handle command-line roles owned by the native platform integration.
+    ///
+    /// On Windows this dispatches `--service`, `--agent`, installer and upgrade
+    /// commands before a frontend creates any windows. Other platforms have no
+    /// platform command-line role.
+    pub fn platform_cli() -> Option<i32> {
+        #[cfg(windows)]
+        {
+            return crate::winsvc::cli();
+        }
+        #[allow(unreachable_code)]
+        None
+    }
+
+    /// A host reused by a non-Tauri native frontend. Installed Windows builds
+    /// talk to Airhand's SYSTEM service; development builds and other platforms
+    /// keep the host in this process.
+    pub struct HostRuntime {
+        hub: crate::status::StatusHub,
+        backend: HostRuntimeBackend,
+    }
+
+    enum HostRuntimeBackend {
+        InProcess(crate::host::HostService),
+        #[cfg(windows)]
+        Service(crate::winsvc::ipc::AgentLink),
+    }
+
+    impl HostRuntime {
+        pub fn start(
+            link: Arc<LinkConfig>,
+            on_service_stopped: impl FnOnce() + Send + 'static,
+        ) -> Self {
+            let hub = crate::status::new_hub();
+            #[cfg(windows)]
+            if crate::winsvc::installed_here() {
+                hub.send_modify(|status| {
+                    status.service = Some(crate::status::ServiceStatus {
+                        connected: false,
+                        running: false,
+                        elsewhere: false,
+                        autostart: crate::config::settings().autostart,
+                    });
+                });
+                std::thread::spawn(|| {
+                    if let Err(error) = crate::winsvc::start() {
+                        tracing::warn!("can't start the Airhand service: {error:#}");
+                    }
+                });
+                let service = crate::winsvc::ipc::AgentLink::start(hub.clone(), on_service_stopped);
+                return Self {
+                    hub,
+                    backend: HostRuntimeBackend::Service(service),
+                };
+            }
+            let service = crate::host::HostService::start_with_link(hub.clone(), link);
+            let _ = on_service_stopped;
+            Self {
+                hub,
+                backend: HostRuntimeBackend::InProcess(service),
+            }
+        }
+
+        pub fn status(&self) -> crate::status::StatusHub {
+            self.hub.clone()
+        }
+
+        pub fn service_mode(&self) -> bool {
+            #[cfg(windows)]
+            {
+                return matches!(self.backend, HostRuntimeBackend::Service(_));
+            }
+            #[allow(unreachable_code)]
+            false
+        }
+
+        pub fn set_startup(&self, on: bool) -> Result<StartupStatus, String> {
+            match &self.backend {
+                HostRuntimeBackend::InProcess(_) => set_startup(on),
+                #[cfg(windows)]
+                HostRuntimeBackend::Service(link) => {
+                    link.send(crate::winsvc::ipc::ToAgent::SetAutostart { on });
+                    Ok(if on {
+                        StartupStatus::On
+                    } else {
+                        StartupStatus::Off
+                    })
+                }
+            }
+        }
+
+        pub fn kick_all(&self) {
+            match &self.backend {
+                HostRuntimeBackend::InProcess(host) => host.send(crate::host::HostCmd::KickAll),
+                #[cfg(windows)]
+                HostRuntimeBackend::Service(link) => {
+                    link.send(crate::winsvc::ipc::ToAgent::KickAll)
+                }
+            }
+        }
+
+        pub fn new_control_code(&self) {
+            match &self.backend {
+                HostRuntimeBackend::InProcess(host) => host.send(crate::host::HostCmd::NewCode),
+                #[cfg(windows)]
+                HostRuntimeBackend::Service(link) => {
+                    link.send(crate::winsvc::ipc::ToAgent::NewCode)
+                }
+            }
+        }
+
+        pub fn new_pairing_code(&self) {
+            match &self.backend {
+                HostRuntimeBackend::InProcess(host) => host.gate().new_pairing_code(),
+                #[cfg(windows)]
+                HostRuntimeBackend::Service(link) => {
+                    link.send(crate::winsvc::ipc::ToAgent::NewPairingCode)
+                }
+            }
+        }
+
+        pub fn forget_paired(&self) {
+            match &self.backend {
+                HostRuntimeBackend::InProcess(host) => host.gate().forget_paired(),
+                #[cfg(windows)]
+                HostRuntimeBackend::Service(link) => {
+                    link.send(crate::winsvc::ipc::ToAgent::ForgetPaired)
+                }
+            }
+        }
+
+        /// Load the user's controller identity and persist a newly-created key
+        /// through the SYSTEM agent when the install directory is protected.
+        pub fn controller_identity(&self) -> Identity {
+            let (identity, new_key) = crate::config::controller_identity();
+            if let Some(key) = new_key {
+                match &self.backend {
+                    HostRuntimeBackend::InProcess(_) => {
+                        if let Err(error) = crate::config::save_controller_key(&key) {
+                            tracing::warn!("can't save the native frontend identity: {error:#}");
+                        }
+                    }
+                    #[cfg(windows)]
+                    HostRuntimeBackend::Service(link) => {
+                        link.send(crate::winsvc::ipc::ToAgent::SaveControllerKey { key });
+                    }
+                }
+            }
+            identity
+        }
+
+        /// Save normalized devices through the same owner as the host config.
+        pub fn save_devices(&self, devices: Vec<Device>) -> anyhow::Result<Vec<Device>> {
+            let devices = crate::devices::normalize(devices);
+            let stored = crate::devices::for_file(devices.clone())?;
+            match &self.backend {
+                HostRuntimeBackend::InProcess(_) => crate::config::save_devices(&stored)?,
+                #[cfg(windows)]
+                HostRuntimeBackend::Service(link) => {
+                    link.send(crate::winsvc::ipc::ToAgent::SaveDevices { devices: stored });
+                }
+            }
+            Ok(devices)
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for HostRuntime {
+        fn drop(&mut self) {
+            if matches!(&self.backend, HostRuntimeBackend::Service(_))
+                && let Err(error) = crate::winsvc::stop()
+            {
+                tracing::warn!("can't stop the Airhand service: {error:#}");
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct AppInfo {
+        pub version: &'static str,
+        pub server: String,
+        pub pinned: bool,
+        pub hostname: String,
+        pub config_path: Option<String>,
+        pub lang: Lang,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum HostPermissionStatus {
+        #[default]
+        NotRequired,
+        Mac {
+            screen: bool,
+            input: bool,
+        },
+        Wayland {
+            denied: bool,
+        },
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum HostPermissionKind {
+        Screen,
+        Input,
+    }
+
+    /// Whether this native frontend will be opened automatically for the
+    /// current desktop user. Windows is deliberately left to Airhand's
+    /// installed service, whose pre-login lifecycle cannot be reproduced by a
+    /// per-user startup shortcut.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum StartupStatus {
+        #[default]
+        Unsupported,
+        Off,
+        On,
+        NeedsApproval,
+        NotInstalled,
+        Unavailable,
+    }
+
+    /// The same relay, certificate trust store and computer identity used by
+    /// Airhand's Tauri host and controller.
+    pub fn link_config() -> Arc<LinkConfig> {
+        crate::config::link()
+    }
+
+    pub fn app_info() -> AppInfo {
+        let link = crate::config::link();
+        AppInfo {
+            version: crate::config::VERSION,
+            server: link.server.clone(),
+            pinned: link.pinned(),
+            hostname: link.name.clone(),
+            config_path: crate::config::path().map(|path| path.display().to_string()),
+            lang: crate::i18n::current(),
+        }
+    }
+
+    pub fn set_language(lang: Lang) {
+        crate::i18n::set(lang);
+    }
+
+    /// Local GPU picture-enhancement preference shared by native frontends.
+    pub fn display_enhancement() -> String {
+        crate::config::display_enhancement()
+    }
+
+    pub fn set_display_enhancement(level: &str) -> Result<(), String> {
+        crate::config::save_display_enhancement(level).map_err(|error| error.to_string())
+    }
+
+    /// Whether the native controller draws a responsive local copy of the
+    /// remote cursor while the captured frame already contains one.
+    pub fn display_local_cursor() -> bool {
+        crate::config::display_local_cursor()
+    }
+
+    pub fn set_display_local_cursor(enabled: bool) -> Result<(), String> {
+        crate::config::save_display_local_cursor(enabled).map_err(|error| error.to_string())
+    }
+
+    /// Current host-side permission state for native frontends. Wayland
+    /// authorization is tied to a RemoteDesktop portal session, so it is
+    /// requested when the first controller connects rather than from Settings.
+    pub fn host_permissions() -> HostPermissionStatus {
+        #[cfg(target_os = "macos")]
+        {
+            let permissions = crate::host::macos::permissions();
+            return HostPermissionStatus::Mac {
+                screen: permissions.screen,
+                input: permissions.input,
+            };
+        }
+        #[cfg(target_os = "linux")]
+        if crate::host::wayland::active() {
+            // Portal authorization is negotiated separately for each session.
+            return HostPermissionStatus::Wayland { denied: false };
+        }
+        HostPermissionStatus::NotRequired
+    }
+
+    /// Ask the platform for host permissions where a standalone request is
+    /// supported. Wayland must request through its live portal session.
+    pub fn request_host_permissions() {
+        #[cfg(target_os = "macos")]
+        crate::host::macos::request_permissions();
+    }
+
+    pub fn open_host_permission_settings(kind: HostPermissionKind) {
+        #[cfg(target_os = "macos")]
+        crate::host::macos::open_privacy_settings(match kind {
+            HostPermissionKind::Screen => crate::host::macos::PrivacyPane::ScreenRecording,
+            HostPermissionKind::Input => crate::host::macos::PrivacyPane::Accessibility,
+        });
+        #[cfg(not(target_os = "macos"))]
+        let _ = kind;
+    }
+
+    /// Current per-user startup registration for native frontends.
+    pub fn startup_status() -> StartupStatus {
+        #[cfg(target_os = "macos")]
+        {
+            return match crate::login_item::state() {
+                Some(crate::login_item::State::Off) => StartupStatus::Off,
+                Some(crate::login_item::State::On) => StartupStatus::On,
+                Some(crate::login_item::State::NeedsApproval) => StartupStatus::NeedsApproval,
+                Some(crate::login_item::State::NotInstalled) => StartupStatus::NotInstalled,
+                None => StartupStatus::Unavailable,
+            };
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(path) = linux_autostart_path() else {
+                return StartupStatus::Unavailable;
+            };
+            let Ok(exe) = std::env::current_exe() else {
+                return StartupStatus::Unavailable;
+            };
+            return linux_autostart_status_at(&path, &exe);
+        }
+        #[allow(unreachable_code)]
+        StartupStatus::Unsupported
+    }
+
+    /// Change per-user startup registration. macOS may wait for an XPC reply,
+    /// so callers should run this outside the UI thread.
+    pub fn set_startup(on: bool) -> Result<StartupStatus, String> {
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = on;
+        #[cfg(target_os = "macos")]
+        {
+            let state = crate::login_item::set(on, true)?;
+            let status = match state {
+                crate::login_item::State::Off => StartupStatus::Off,
+                crate::login_item::State::On => StartupStatus::On,
+                crate::login_item::State::NeedsApproval => StartupStatus::NeedsApproval,
+                crate::login_item::State::NotInstalled => StartupStatus::NotInstalled,
+            };
+            if state != crate::login_item::State::NotInstalled {
+                let recorded = state == crate::login_item::State::On;
+                if let Err(error) = crate::config::save_autostart(recorded) {
+                    tracing::warn!("can't save the native frontend startup setting: {error:#}");
+                }
+            }
+            return Ok(status);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let path = linux_autostart_path()
+                .ok_or_else(|| "the desktop configuration directory is unavailable".to_string())?;
+            let exe = std::env::current_exe()
+                .map_err(|error| format!("can't locate the Airhand executable: {error}"))?;
+            set_linux_autostart_at(&path, &exe, on)?;
+            return Ok(if on {
+                StartupStatus::On
+            } else {
+                StartupStatus::Off
+            });
+        }
+        #[allow(unreachable_code)]
+        Err("startup registration is managed by the installed Airhand service".into())
+    }
+
+    /// Prepare a native macOS frontend for complete removal.  Login-item
+    /// registration must be removed while the app bundle still exists, then
+    /// configuration writes are frozen so the keep-file worker cannot recreate
+    /// `config.toml` after the uninstaller deletes it.
+    #[cfg(target_os = "macos")]
+    pub fn prepare_uninstall() -> Result<(), String> {
+        let result = crate::login_item::unregister();
+        crate::config::freeze();
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_autostart_path() -> Option<std::path::PathBuf> {
+        Some(
+            dirs::config_dir()?
+                .join("autostart")
+                .join("app.airhand.plico.desktop"),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_autostart_status_at(path: &std::path::Path, exe: &std::path::Path) -> StartupStatus {
+        match std::fs::read_to_string(path) {
+            Ok(entry) if entry == linux_autostart_entry(exe) => StartupStatus::On,
+            Ok(entry) if entry.contains("X-Airhand-Plico-Autostart=true") => {
+                if set_linux_autostart_at(path, exe, true).is_ok() {
+                    StartupStatus::On
+                } else {
+                    StartupStatus::Unavailable
+                }
+            }
+            Ok(_) => StartupStatus::Off,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => StartupStatus::Off,
+            Err(_) => StartupStatus::Unavailable,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_linux_autostart_at(
+        path: &std::path::Path,
+        exe: &std::path::Path,
+        on: bool,
+    ) -> Result<(), String> {
+        if !on {
+            return match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(format!("can't remove {}: {error}", path.display())),
+            };
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| "invalid desktop startup path".to_string())?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("can't create {}: {error}", parent.display()))?;
+        let temporary = path.with_extension(format!("desktop.{}.tmp", std::process::id()));
+        let result = (|| {
+            std::fs::write(&temporary, linux_autostart_entry(exe))
+                .map_err(|error| format!("can't write {}: {error}", temporary.display()))?;
+            std::fs::rename(&temporary, path)
+                .map_err(|error| format!("can't install {}: {error}", path.display()))
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(temporary);
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_autostart_entry(exe: &std::path::Path) -> String {
+        let exe = exe.to_string_lossy();
+        let mut quoted = String::with_capacity(exe.len() + 2);
+        quoted.push('"');
+        for character in exe.chars() {
+            if matches!(character, '\\' | '"' | '`' | '$') {
+                quoted.push('\\');
+            }
+            quoted.push(character);
+        }
+        quoted.push('"');
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Airhand\nComment=Allow secure remote access after sign-in\nExec={quoted} --background\nTerminal=false\nX-GNOME-Autostart-enabled=true\nX-Airhand-Plico-Autostart=true\n"
+        )
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    mod startup_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+
+        #[test]
+        fn xdg_autostart_round_trip_is_exact_and_handles_quoted_paths() {
+            let root = std::env::temp_dir().join(format!(
+                "airhand-autostart-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let path = root.join("autostart/app.airhand.plico.desktop");
+            let exe = std::path::Path::new("/opt/Air hand/$preview`/airhand");
+
+            assert_eq!(linux_autostart_status_at(&path, exe), StartupStatus::Off);
+            set_linux_autostart_at(&path, exe, true).unwrap();
+            assert_eq!(linux_autostart_status_at(&path, exe), StartupStatus::On);
+            let entry = std::fs::read_to_string(&path).unwrap();
+            assert!(entry.contains("Exec=\"/opt/Air hand/\\$preview\\`/airhand\" --background"));
+            assert!(entry.contains("X-Airhand-Plico-Autostart=true"));
+
+            let legacy = entry.replace(" --background\n", "\n");
+            std::fs::write(&path, legacy).unwrap();
+            assert_eq!(linux_autostart_status_at(&path, exe), StartupStatus::On);
+            assert!(
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains(" --background\n")
+            );
+
+            std::fs::write(&path, "[Desktop Entry]\nExec=/stale/path\n").unwrap();
+            assert_eq!(linux_autostart_status_at(&path, exe), StartupStatus::Off);
+            set_linux_autostart_at(&path, exe, false).unwrap();
+            assert!(!path.exists());
+            set_linux_autostart_at(&path, exe, false).unwrap();
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    /// Load (or create) this user's stable controller identity.
+    pub fn controller_identity() -> Identity {
+        let (identity, new_key) = crate::config::controller_identity();
+        if let Some(key) = new_key
+            && let Err(error) = crate::config::save_controller_key(&key)
+        {
+            tracing::warn!("can't save the native frontend identity: {error:#}");
+        }
+        identity
+    }
+
+    pub fn load_devices() -> Vec<Device> {
+        crate::devices::load()
+    }
+
+    pub fn save_devices(devices: Vec<Device>) -> anyhow::Result<Vec<Device>> {
+        let devices = crate::devices::normalize(devices);
+        let stored = crate::devices::for_file(devices.clone())?;
+        crate::config::save_devices(&stored)?;
+        Ok(devices)
+    }
+
+    /// Create the same echo-suppressing system clipboard synchronizer used by
+    /// the Tauri controller.
+    pub fn clipboard_sync() -> Box<dyn airhand_link::controller::ClipboardSync> {
+        Box::new(crate::clipboard::ClipSync::new())
+    }
+
+    /// Read text from this desktop's system clipboard.
+    pub fn clipboard_text() -> anyhow::Result<String> {
+        crate::clipboard::get_text().map_err(Into::into)
+    }
+}
+
 const CONSOLE: &str = "main";
 
 /// 登录时自动启动用的命令行参数：只在托盘里运行，不打开主窗口（Windows 的 Run 项带着它，见 `winsvc`）

@@ -193,8 +193,20 @@ pub struct HostService {
 
 impl HostService {
     /// 启动被控端，状态写进 `hub` 的 [`AppStatus::host`](crate::status::AppStatus::host)。
-    /// `code`：取回哪个控制码；同一个进程里停下再启动的被控端要用同一个 [`HostCode`]
+    /// `code`：同一个进程里停下再启动的被控端要用同一个控制码。
     pub fn start(hub: StatusHub, code: HostCode) -> Self {
+        Self::start_impl(hub, code, None)
+    }
+
+    pub fn start_with_link(hub: StatusHub, link: Arc<airhand_link::net::LinkConfig>) -> Self {
+        Self::start_impl(hub, HostCode::default(), Some(link))
+    }
+
+    fn start_impl(
+        hub: StatusHub,
+        code: HostCode,
+        link: Option<Arc<airhand_link::net::LinkConfig>>,
+    ) -> Self {
         clock::init();
         let lock_on_end = Some(ending::lock_on_end());
         // 不自动睡眠只有 macOS 有（菜单里只在知道现在的设置时显示）
@@ -224,7 +236,7 @@ impl HostService {
         });
         let gate = DesktopGate::load(hub.clone());
         let (cmd, rx) = mpsc::unbounded_channel();
-        let task = tauri::async_runtime::spawn(run(hub, gate.clone(), code, rx));
+        let task = tauri::async_runtime::spawn(run(hub, gate.clone(), code, rx, link));
         Self {
             task,
             cmd,
@@ -262,6 +274,7 @@ async fn run(
     gate: Arc<DesktopGate>,
     code: HostCode,
     mut cmds: mpsc::UnboundedReceiver<HostCmd>,
+    link: Option<Arc<airhand_link::net::LinkConfig>>,
 ) {
     // 上次意外退出时虚拟显示器还启用着、防窥撤下的本机显示器还没放回来：先恢复，再接会话
     let _ = tokio::task::spawn_blocking(virtual_display::recover).await;
@@ -270,7 +283,10 @@ async fn run(
         gate: gate.clone(),
         code: code.clone(),
     });
-    let mut links = config::watch_link();
+    let fixed_link = link.map(|link| tokio::sync::watch::channel(link).0);
+    let mut links = fixed_link
+        .as_ref()
+        .map_or_else(config::watch_link, |link| link.subscribe());
     let host_terms = terminal::host();
     let mut terminals = host_terms.subscribe();
     loop {

@@ -7,6 +7,7 @@
 //! * 被控端 → 托盘：[`AgentStatus`]，连上时发一次，之后有变化就发；终端输出只回答请求它的托盘；
 //! * 托盘 → 被控端：[`ToAgent`]。
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -478,6 +479,7 @@ async fn run(
     let name = pipe_name(my_session());
     let mut seen_running = false;
     // 断开期间选的界面语言、外观、更新的设置：连上之后先发，不然就没记进配置文件
+    let mut pending_persistent = VecDeque::new();
     let mut lang = None;
     let mut theme = None;
     let mut update = None;
@@ -485,8 +487,16 @@ async fn run(
         match open(&name) {
             Ok(pipe) => {
                 let first = [lang.take(), theme.take(), update.take()];
-                if let Err(e) =
-                    talk(pipe, &hub, &mut rx, &mut reads, &mut seen_running, first).await
+                if let Err(e) = talk(
+                    pipe,
+                    &hub,
+                    &mut rx,
+                    &mut reads,
+                    &mut pending_persistent,
+                    &mut seen_running,
+                    first,
+                )
+                .await
                 {
                     debug!("lost the connection to the host: {e:#}");
                 }
@@ -509,6 +519,7 @@ async fn run(
                 ToAgent::SetLanguage { .. } => lang = Some(msg),
                 ToAgent::SetTheme { .. } => theme = Some(msg),
                 ToAgent::SetUpdate { .. } => update = Some(msg),
+                _ if persistent(&msg) => pending_persistent.push_back(msg),
                 _ => {}
             }
         }
@@ -535,6 +546,15 @@ async fn run(
         });
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+fn persistent(message: &ToAgent) -> bool {
+    matches!(
+        message,
+        ToAgent::SetAutostart { .. }
+            | ToAgent::SaveDevices { .. }
+            | ToAgent::SaveControllerKey { .. }
+    )
 }
 
 /// 管道的所有者是不是 SYSTEM 或管理员（被控端以 SYSTEM 运行；普通用户开的管道属于这个用户）
@@ -596,6 +616,7 @@ async fn talk(
     hub: &StatusHub,
     rx: &mut mpsc::UnboundedReceiver<ToAgent>,
     reads: &mut mpsc::Receiver<TerminalRead>,
+    pending_persistent: &mut VecDeque<ToAgent>,
     seen_running: &mut bool,
     first: [Option<ToAgent>; 3],
 ) -> Result<()> {
@@ -606,6 +627,10 @@ async fn talk(
     }
     // 同时只发一个读取请求，断管时丢掉等待中的回复，不把输出混进全局状态。
     let mut pending: Option<oneshot::Sender<Option<TerminalChunk>>> = None;
+    while let Some(message) = pending_persistent.front() {
+        send_line(&mut w, message).await?;
+        pending_persistent.pop_front();
+    }
     loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -636,7 +661,12 @@ async fn talk(
             }
             msg = rx.recv() => {
                 let Some(msg) = msg else { return Ok(()) };
-                send_line(&mut w, &msg).await?;
+                if let Err(error) = send_line(&mut w, &msg).await {
+                    if persistent(&msg) {
+                        pending_persistent.push_front(msg);
+                    }
+                    return Err(error);
+                }
             }
             Some(read) = reads.recv(), if pending.is_none() => {
                 if !read.reply.is_closed() {

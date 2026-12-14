@@ -9,6 +9,9 @@
 //! last_used = 2026-11-08T10:20:30Z
 //! quality = { fps = 30, bitrate_kbps = 4000, max_short = 1080, adaptive = true, codec = "h264" }
 //! mouse = "game"
+//! quality = { fps = 30, bitrate_kbps = 4000, max_short = 1080, adaptive = true, codec = "h264", priority = "clarity" }
+//! audio_enabled = false
+//! mic_enabled = true
 //! resume = "q83vEjRWeJCrze8SNFZ4kA=="
 //! host_key = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 //! ```
@@ -74,6 +77,21 @@ pub struct Device {
     pub mouse: Option<String>,
     #[serde(default)]
     pub swap_ctrl_command: bool,
+    /// 每台设备独立的控制偏好。没有这些字段的旧配置沿用界面原来的默认值。
+    #[serde(default = "enabled")]
+    pub clipboard_sync: bool,
+    #[serde(default = "enabled")]
+    pub audio_enabled: bool,
+    #[serde(default)]
+    pub mic_enabled: bool,
+    #[serde(default)]
+    pub av_sync_enabled: bool,
+    #[serde(default)]
+    pub view_original: bool,
+}
+
+const fn enabled() -> bool {
+    true
 }
 
 /// 认识的鼠标模式（自动是默认，不记）
@@ -178,6 +196,26 @@ fn from_table(t: &Table) -> Option<Device> {
             .map(Into::into),
         swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
+        clipboard_sync: t
+            .get("clipboard_sync")
+            .and_then(Item::as_bool)
+            .unwrap_or(true),
+        audio_enabled: t
+            .get("audio_enabled")
+            .and_then(Item::as_bool)
+            .unwrap_or(true),
+        mic_enabled: t
+            .get("mic_enabled")
+            .and_then(Item::as_bool)
+            .unwrap_or(false),
+        av_sync_enabled: t
+            .get("av_sync_enabled")
+            .and_then(Item::as_bool)
+            .unwrap_or(false),
+        view_original: t
+            .get("view_original")
+            .and_then(Item::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -273,6 +311,21 @@ pub fn to_table(d: &Device) -> Option<Table> {
     }
     if d.swap_ctrl_command {
         t["swap_ctrl_command"] = toml_edit::value(true);
+    }
+    if !d.clipboard_sync {
+        t["clipboard_sync"] = toml_edit::value(false);
+    }
+    if !d.audio_enabled {
+        t["audio_enabled"] = toml_edit::value(false);
+    }
+    if d.mic_enabled {
+        t["mic_enabled"] = toml_edit::value(true);
+    }
+    if d.av_sync_enabled {
+        t["av_sync_enabled"] = toml_edit::value(true);
+    }
+    if d.view_original {
+        t["view_original"] = toml_edit::value(true);
     }
     if let Some(r) = &d.resume {
         t["resume"] = toml_edit::value(STANDARD.encode(r));
@@ -371,6 +424,11 @@ mod tests {
             mouse: Some("game".into()),
             swap_ctrl_command: true,
             host_key: Some("ab".repeat(32)),
+            clipboard_sync: true,
+            audio_enabled: true,
+            mic_enabled: false,
+            av_sync_enabled: false,
+            view_original: false,
         }
     }
 
@@ -394,6 +452,11 @@ mod tests {
     fn table_roundtrip() {
         let mut d = device("482913", 1_762_597_230_000);
         d.alias = Some("设计部".into());
+        d.clipboard_sync = false;
+        d.audio_enabled = false;
+        d.mic_enabled = true;
+        d.av_sync_enabled = true;
+        d.view_original = true;
         let t = to_table(&d).unwrap();
         assert_eq!(from_table(&t), Some(d.clone()));
         // 没有可选项的也行
@@ -449,6 +512,11 @@ name = "no code"
         let list = entries(&doc);
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].code, "123456");
+        assert!(list[0].clipboard_sync);
+        assert!(list[0].audio_enabled);
+        assert!(!list[0].mic_enabled);
+        assert!(!list[0].av_sync_enabled);
+        assert!(!list[0].view_original);
         assert_eq!(list[1].name, "Mac");
         assert!(list[1].last_used > 0);
         // 帧率超出范围：画质整个不要，用控制台的默认
